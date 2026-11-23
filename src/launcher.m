@@ -19,6 +19,25 @@ static void UnregisterSelfFromLaunchServices(void) {
   @try { [t launch]; } @catch (NSException *e) {}
 }
 
+// 有些终端/IDE/Electron 宿主会把 ELECTRON_RUN_AS_NODE=1、NODE_OPTIONS 之类变量留在环境里。
+// 只要这些变量传到被启动的 Electron 应用，它就会以 Node 模式运行并立刻 exit(0)——
+// 用户看到的就是"点了图标一闪就没了"。启动子进程前统一清掉，避免污染被启动的应用。
+static void DLSanitizeProcessEnvironment(void) {
+  static const char *kBlocked[] = {
+    "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ATTACH_CONSOLE", "ELECTRON_ENABLE_LOGGING",
+    "ELECTRON_ENABLE_STACK_DUMPING", "ELECTRON_FORCE_IS_PACKAGED",
+    "ELECTRON_DEFAULT_ERROR_MODE", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", NULL
+  };
+  for (int i = 0; kBlocked[i]; i++) unsetenv(kBlocked[i]);
+}
+
+static NSDictionary *DLSanitizedEnvironment(void) {
+  DLSanitizeProcessEnvironment();
+  return [[NSProcessInfo processInfo] environment];
+}
+
 static NSString *gGroup = @"";
 static NSString *gListKey = @"";
 static NSString *gGroupFile = @"";
@@ -2408,6 +2427,7 @@ static NSString *ResolveAppPath(NSString *target) {
   if (getenv("DOCKLAUNCHER_TEST_CLICKLOG")) fprintf(stderr, "OPEN sel=%ld target=%s label=%s\n", (long)self.sel, [target UTF8String], [self.items[self.sel][@"label"] UTF8String]);
   NSTask *task = [[NSTask alloc] init];
   task.launchPath = @"/usr/bin/open";
+  task.environment = DLSanitizedEnvironment();
   if ([target hasPrefix:@"/"]) task.arguments = @[target];
   else task.arguments = @[@"-a", target];
   RecordAppUsage(target, gGroup, self.items[self.sel][@"label"]);
@@ -5727,6 +5747,7 @@ static NSString *const kSharedShortcutSuite = @"com.docklaunchers.shared";
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    DLSanitizeProcessEnvironment();
     if (argc >= 2 && strcmp(argv[1], "--restore-dock") == 0) {
       [NSApplication sharedApplication];
       Controller *c = [[Controller alloc] init];

@@ -23,6 +23,24 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 typedef void (*DLMRInfoFn)(dispatch_queue_t, void (^)(CFDictionaryRef info));
+// 有些终端/IDE/Electron 宿主会把 ELECTRON_RUN_AS_NODE=1、NODE_OPTIONS 之类变量留在环境里。
+// 只要这些变量传到被启动的 Electron 应用，它就会以 Node 模式运行并立刻 exit(0)——
+// 用户看到的就是"点了图标一闪就没了"。启动子进程前统一清掉，避免污染被启动的应用。
+static void DLSanitizeProcessEnvironment(void) {
+  static const char *kBlocked[] = {
+    "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ATTACH_CONSOLE", "ELECTRON_ENABLE_LOGGING",
+    "ELECTRON_ENABLE_STACK_DUMPING", "ELECTRON_FORCE_IS_PACKAGED",
+    "ELECTRON_DEFAULT_ERROR_MODE", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", NULL
+  };
+  for (int i = 0; kBlocked[i]; i++) unsetenv(kBlocked[i]);
+}
+
+static NSDictionary *DLSanitizedEnvironment(void) {
+  DLSanitizeProcessEnvironment();
+  return [[NSProcessInfo processInfo] environment];
+}
 typedef void (*DLMRPlayFn)(dispatch_queue_t, void (^)(Boolean playing));
 typedef void (*DLMRPIDFn)(dispatch_queue_t, void (^)(int pid));
 typedef void (*DLMRSendFn)(unsigned int command, NSDictionary *options);
@@ -4732,6 +4750,7 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
   NSTask *t = [[NSTask alloc] init];
   t.launchPath = ui;
   t.arguments = @[@"--group", name, @"--list", list, @"--file", file, @"--icon", icon, @"--pidfile", pidfile];
+  t.environment = DLSanitizedEnvironment();
   t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
   t.standardError = [NSFileHandle fileHandleWithNullDevice];
   @try { [t launch]; } @catch (NSException *e) {}
@@ -34764,6 +34783,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    DLSanitizeProcessEnvironment();
     [NSApplication sharedApplication];
     Method m1 = class_getInstanceMethod([NSAlert class], @selector(runModal));
     Method m2 = class_getInstanceMethod([NSAlert class], @selector(dl_runModalFront));
