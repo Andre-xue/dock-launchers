@@ -1389,6 +1389,7 @@ static NSString *ResolveAppPath(NSString *target) {
 }
 
 - (void)dockCollapseGroups:(id)sender {
+  if (![self launcherExpandedOn]) return; // 已经收起：不再重复重启 Dock
   NSString *bin = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/DockLaunchers.noindex/.launcher/DockLaunchers.app/Contents/MacOS/dockmode"];
   if (![[NSFileManager defaultManager] fileExistsAtPath:bin])
     bin = @"/Applications/DockLaunchers.noindex/.launcher/DockLaunchers.app/Contents/MacOS/dockmode";
@@ -5898,7 +5899,7 @@ int main(int argc, const char *argv[]) {
     [c.window makeKeyWindow];
     if (getenv("DOCKLAUNCHER_BENCH")) fprintf(stderr, "MAKEKEY_DONE\n");
     [NSApp activateIgnoringOtherApps:YES];
-    [delegate autoCollapseIfEnabled];
+    // 自动收回由常驻的控制台计时（面板进程随时会退出，计时器放在这里永远等不到）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       c.window.level = NSNormalWindowLevel;
     });

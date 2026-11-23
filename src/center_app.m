@@ -2022,6 +2022,16 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property (strong) NSButton *dockMagnifyCheck, *dockAutohideCheck, *dockLivePreviewCheck;
 @property (strong) NSButton *dockLauncherCheck;
 @property (strong) NSButton *dockLauncherAutoCollapseCheck;
+@property (strong) NSButton *dockLauncherHoverCheck;
+@property (assign) NSUInteger launcherAutoCollapseGen;
+@property (strong) NSTimer *launcherHoverTimer;
+@property (assign) NSUInteger launcherHoverTicks;
+@property (assign) BOOL launcherHoverCollapsed;
+@property (assign) NSTimeInterval launcherHoverStart;
+@property (assign) BOOL launcherHoverFired;
+@property (assign) NSRect launcherTileRect;
+@property (assign) NSTimeInterval launcherTileRectAt;
+@property (assign) BOOL launcherHoverAXWarned;
 @property (strong) NSPopUpButton *dockLauncherDelayPopup;
 @property (strong) ColorHoverButton *popoverDockToggleBtn, *launcherHotkeyBtn;
 @property (strong) id launcherHotkeyMonitor;
@@ -3578,6 +3588,14 @@ static void HideDockHoverTip(void) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+  if (getenv("DOCKLAUNCHERS_CENTER_HOVERINFO")) {
+    fprintf(stderr, "AXTRUST=%d\n", AXIsProcessTrusted() ? 1 : 0);
+    for (int i = 0; i < 2; i++) {
+      NSRect r = [self launcherTileScreenRect];
+      fprintf(stderr, "TILE%d x=%.1f y=%.1f w=%.1f h=%.1f\n", i, r.origin.x, r.origin.y, r.size.width, r.size.height);
+    }
+    exit(0);
+  }
   // 单实例：避免重复 Dock 图标/菜单栏图标
   NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
   pid_t me = [[NSProcessInfo processInfo] processIdentifier];
@@ -3627,6 +3645,7 @@ static void HideDockHoverTip(void) {
   [self installTranslationHotKey];
   [self installAllGlobalHotkeys];
   [self installGroupHotkeys];
+  [self startLauncherHoverWatch];
   [self startClipboardMonitor];
   [self loadAppShortcuts];
   [self buildWindow];
@@ -4716,6 +4735,7 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
   t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
   t.standardError = [NSFileHandle fileHandleWithNullDevice];
   @try { [t launch]; } @catch (NSException *e) {}
+  [self scheduleAutoCollapseAfterGroupOpen];
 }
 
 - (void)openGroupPath:(NSString *)path {
@@ -7646,9 +7666,170 @@ static BOOL ValidGroupName(NSString *raw) {
   else [self showToast:@"收起失败：找不到或无法运行 DockLaunchers 启动器"];
 }
 
-// Dock 外观「启动分组后自动收回」开关（分组 App 内读取，默认开）
+// Dock 外观「启动分组后自动收回」开关（默认开）
 - (void)dockLauncherAutoCollapseToggled:(NSButton *)s {
   [[NSUserDefaults standardUserDefaults] setBool:(s.state == NSControlStateValueOn) forKey:@"centerDockLauncherAutoCollapse"];
+}
+
+// Dock 外观「鼠标悬停自动展开」开关（默认开）
+- (void)dockLauncherHoverExpandToggled:(NSButton *)s {
+  [[NSUserDefaults standardUserDefaults] setBool:(s.state == NSControlStateValueOn) forKey:@"centerDockLauncherHoverExpand"];
+}
+
+- (BOOL)launcherAutoCollapseEnabled {
+  id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"centerDockLauncherAutoCollapse"];
+  return v ? [v boolValue] : YES;
+}
+
+- (double)launcherAutoCollapseDelayValue {
+  id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"centerDockLauncherAutoCollapseDelay"];
+  double d = v ? [v doubleValue] : 10.0;
+  if (d < 0) d = 0;
+  if (d > 180) d = 180;
+  return d;
+}
+
+- (BOOL)launcherHoverExpandEnabled {
+  id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"centerDockLauncherHoverExpand"];
+  return v ? [v boolValue] : YES;
+}
+
+// 打开分组后自动收回：计时放在常驻的控制台里。
+// 以前这段 dispatch_after 写在分组面板进程里，而面板一选应用就 exit(0)，
+// 计时器随进程消失，所以「启动分组后自动收回」看起来永远不生效。
+- (void)scheduleAutoCollapseAfterGroupOpen {
+  NSUInteger gen = ++self.launcherAutoCollapseGen;
+  if (![self launcherAutoCollapseEnabled] || ![self dockLauncherModeOn]) return;
+  double delay = [self launcherAutoCollapseDelayValue];
+  __weak typeof(self) weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.5, delay) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    typeof(self) s = weakSelf;
+    if (!s || gen != s.launcherAutoCollapseGen) return;
+    if (![s launcherAutoCollapseEnabled] || ![s dockLauncherModeOn]) return;
+    if (![s dockLauncherExpandedOn]) return; // 已经收起了
+    if ([s runDockLauncherMode:@"--collapse"]) [s showToast:@"分组已自动收回，鼠标悬停启动器图标即可展开"];
+    [s launcherHoverSyncState];
+  });
+}
+
+// 悬停展开：面板收起后，鼠标停在 Dock 上的启动器图标上就自动展开分组。
+// 用轮询 NSEvent.mouseLocation + AX 读 Dock 图标的屏幕位置，不需要事件监听权限。
+- (void)startLauncherHoverWatch {
+  if (getenv("DOCKLAUNCHERS_CENTER_SELFTEST")) return;
+  if (self.launcherHoverTimer) return;
+  [self launcherHoverSyncState];
+  __weak typeof(self) weakSelf = self;
+  NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+    [weakSelf launcherHoverTick];
+  }];
+  t.tolerance = 0.05;
+  self.launcherHoverTimer = t;
+}
+
+- (void)launcherHoverSyncState {
+  BOOL collapsed = [self dockLauncherModeOn] && ![self dockLauncherExpandedOn];
+  if (collapsed == self.launcherHoverCollapsed) return;
+  self.launcherHoverCollapsed = collapsed;
+  self.launcherTileRect = NSZeroRect;
+  self.launcherHoverStart = 0;
+  self.launcherHoverFired = NO;
+}
+
+- (void)launcherHoverTick {
+  if (++self.launcherHoverTicks % 5 == 0) [self launcherHoverSyncState];
+  if (!self.launcherHoverCollapsed || self.launcherHoverFired) { self.launcherHoverStart = 0; return; }
+  if (![self launcherHoverExpandEnabled]) { self.launcherHoverStart = 0; return; }
+  NSRect tile = [self launcherTileScreenRectCached:YES];
+  if (NSIsEmptyRect(tile)) { self.launcherHoverStart = 0; return; }
+  NSPoint p = [NSEvent mouseLocation];
+  if (!NSPointInRect(p, tile)) { self.launcherHoverStart = 0; return; }
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  if (self.launcherHoverStart <= 0) { self.launcherHoverStart = now; return; }
+  if (now - self.launcherHoverStart < 0.28) return;
+  [self fireLauncherHoverExpand];
+}
+
+- (void)fireLauncherHoverExpand {
+  self.launcherHoverFired = YES;
+  self.launcherHoverStart = 0;
+  self.launcherTileRect = NSZeroRect;
+  if (![self runDockLauncherMode:@"--expand"]) {
+    self.launcherHoverFired = NO;
+    return;
+  }
+  [self showToast:@"已展开分组图标（可用快捷键或右键菜单收起）"];
+  self.launcherHoverCollapsed = NO;
+}
+
+- (NSRect)launcherTileScreenRectCached:(BOOL)allowCache {
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  if (allowCache && !NSIsEmptyRect(self.launcherTileRect) && now - self.launcherTileRectAt < 2.0) return self.launcherTileRect;
+  NSRect r = [self launcherTileScreenRect];
+  self.launcherTileRect = r;
+  self.launcherTileRectAt = now;
+  return r;
+}
+
+// 在 Dock 的 AX 树里找启动器 tile。AX 坐标原点在左上，这里换成 Cocoa 的左下原点。
+- (NSRect)launcherTileScreenRect {
+  if (!AXIsProcessTrusted()) {
+    if (!self.launcherHoverAXWarned) {
+      self.launcherHoverAXWarned = YES;
+      [self showToast:@"悬停展开需要「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能"];
+    }
+    return NSZeroRect;
+  }
+  NSRunningApplication *dock = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
+  if (!dock) return NSZeroRect;
+  AXUIElementRef app = AXUIElementCreateApplication(dock.processIdentifier);
+  if (!app) return NSZeroRect;
+  NSRect found = NSZeroRect;
+  NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)app];
+  for (NSInteger depth = 0; depth < 4 && queue.count && NSIsEmptyRect(found); depth++) {
+    NSUInteger n = queue.count;
+    for (NSUInteger q = 0; q < n && NSIsEmptyRect(found); q++) {
+      AXUIElementRef el = (__bridge AXUIElementRef)queue[q];
+      NSString *title = nil, *desc = nil;
+      CFTypeRef tv = NULL;
+      if (AXUIElementCopyAttributeValue(el, kAXTitleAttribute, &tv) == kAXErrorSuccess && tv) title = CFBridgingRelease(tv);
+      CFTypeRef dvb = NULL;
+      if (AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute, &dvb) == kAXErrorSuccess && dvb) desc = CFBridgingRelease(dvb);
+      // 只认启动器自己（精确名字），否则会误命中 Dock 里的「DockLaunchers控制台」
+      BOOL match = NO;
+      for (NSString *n2 in @[title ?: @"", desc ?: @""]) {
+        if (n2.length && [n2 caseInsensitiveCompare:@"DockLaunchers"] == NSOrderedSame) match = YES;
+      }
+      CFTypeRef uv = NULL;
+      if (AXUIElementCopyAttributeValue(el, kAXURLAttribute, &uv) == kAXErrorSuccess && uv) {
+        NSURL *u = CFBridgingRelease(uv);
+        if ([u isKindOfClass:[NSURL class]] && [u.path rangeOfString:@".launcher/DockLaunchers.app"].location != NSNotFound) match = YES;
+      }
+      if (match) {
+        CGPoint pos = CGPointZero; CGSize size = CGSizeZero;
+        CFTypeRef pv = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &pv) == kAXErrorSuccess && pv) {
+          AXValueGetValue((AXValueRef)pv, kAXValueCGPointType, &pos); CFRelease(pv);
+        }
+        CFTypeRef sv = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sv) == kAXErrorSuccess && sv) {
+          AXValueGetValue((AXValueRef)sv, kAXValueCGSizeType, &size); CFRelease(sv);
+        }
+        if (size.width > 1 && size.height > 1) {
+          NSScreen *scr = [NSScreen screens].firstObject;
+          CGFloat H = scr ? scr.frame.size.height : 1080;
+          found = NSMakeRect(pos.x, H - pos.y - size.height, size.width, size.height);
+        }
+      }
+      CFTypeRef kids = NULL;
+      if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        NSArray *arr = CFBridgingRelease(kids);
+        for (id k in arr) [queue addObject:k];
+      }
+    }
+    if (n) [queue removeObjectsInRange:NSMakeRange(0, n)];
+  }
+  CFRelease(app);
+  return found;
 }
 
 // 自动收回延迟档位（10/30/50/…/180 秒，默认 10 秒）
@@ -18226,15 +18407,23 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
     lt.frame = NSMakeRect(24, 64, 200, 16); [cv addSubview:lt];
     self.dockLauncherCheck = [NSButton checkboxWithTitle:@"只显示启动器图标" target:self action:@selector(dockLauncherToggled:)];
     self.dockLauncherCheck.state = [self dockLauncherModeOn] ? NSControlStateValueOn : NSControlStateValueOff;
-    self.dockLauncherCheck.frame = NSMakeRect(24, 38, 200, 22);
+    self.dockLauncherCheck.frame = NSMakeRect(24, 38, 128, 22);
     self.dockLauncherCheck.toolTip = @"开启后 Dock 只留一个 DockLaunchers 图标，点击它展开全部分组（启动器隐藏）；分组图标的右键菜单里有「收起分组图标」。关闭则恢复全排列。\n启动器随控制台安装；换新电脑时会自动重建。";
     [cv addSubview:self.dockLauncherCheck];
     self.dockLauncherAutoCollapseCheck = [NSButton checkboxWithTitle:@"启动分组后自动收回" target:self action:@selector(dockLauncherAutoCollapseToggled:)];
     NSUserDefaults *dlUD = [NSUserDefaults standardUserDefaults];
     self.dockLauncherAutoCollapseCheck.state = [dlUD objectForKey:@"centerDockLauncherAutoCollapse"] ? ([dlUD boolForKey:@"centerDockLauncherAutoCollapse"] ? NSControlStateValueOn : NSControlStateValueOff) : NSControlStateValueOn;
-    self.dockLauncherAutoCollapseCheck.frame = NSMakeRect(232, 38, 224, 22);
-    self.dockLauncherAutoCollapseCheck.toolTip = @"展开态下点某个分组图标打开分组后，Dock 自动收回成单个启动器图标。";
+    self.dockLauncherAutoCollapseCheck.frame = NSMakeRect(156, 38, 146, 22);
+    self.dockLauncherAutoCollapseCheck.toolTip = @"展开态下点某个分组图标打开分组后，Dock 自动收回成单个启动器图标（计时由常驻控制台负责，面板关掉也照样收回）。";
     [cv addSubview:self.dockLauncherAutoCollapseCheck];
+    self.dockLauncherHoverCheck = [NSButton checkboxWithTitle:@"悬停即展开" target:self action:@selector(dockLauncherHoverExpandToggled:)];
+    self.dockLauncherHoverCheck.state = [self launcherHoverExpandEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.dockLauncherHoverCheck.frame = NSMakeRect(306, 38, 120, 22);
+  self.dockLauncherCheck.toolTip = @"选中后 Dock 里只显示一个 DockLaunchers 图标，点它才展开分组图标";
+  self.dockLauncherAutoCollapseCheck.toolTip = @"打开某个分组后，若面板关闭或超过设定时间没有操作，Dock 自动收回成单个启动器图标";
+  self.dockLauncherHoverCheck.toolTip = @"收回之后，把鼠标移到 Dock 里的 DockLaunchers 图标上就会自动展开分组";
+    self.dockLauncherHoverCheck.toolTip = @"收起成单个启动器图标后，鼠标停在 Dock 上的启动器图标约 0.3 秒即自动展开分组（需要「辅助功能」权限）。";
+    [cv addSubview:self.dockLauncherHoverCheck];
     ColorHoverButton *expBtn = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(24, 10, 88, 22)];
     expBtn.title = @"展开"; expBtn.hoverColor = [NSColor systemBlueColor];
     expBtn.target = self; expBtn.action = @selector(dockLauncherExpandPressed:);
