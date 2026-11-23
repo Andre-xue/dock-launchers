@@ -101,10 +101,10 @@ bash install.command
 
 ```bash
 bash build.sh
-bash /Users/andre/deepseek/sync-github.sh "feat: 新增设计组"
+bash /Users/andre/ai_project/deepseek/sync-github.sh "feat: 新增设计组"
 # 发版（可选）
-export GH_CONFIG_DIR=/Users/andre/deepseek/tools/gh/config
-/Users/andre/deepseek/tools/gh/gh release create v1.15.0 dist/DockLaunchers-portable.zip
+export GH_CONFIG_DIR=/Users/andre/ai_project/deepseek/tools/gh/config
+/Users/andre/ai_project/deepseek/tools/gh/gh release create v1.15.0 dist/DockLaunchers-portable.zip
 ```
 
 ### 同步到 GitHub 仓库（删除一个分组）
