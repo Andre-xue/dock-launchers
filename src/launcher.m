@@ -1200,8 +1200,8 @@ static NSColor *ThemeSel(NSInteger t) {
   if (chars.length) c = [chars characterAtIndex:0];
   if (event.keyCode == 118) { [self.ctrl toggleSearch]; }              // F4
   else if ((event.modifierFlags & NSEventModifierFlagCommand) && c == ' ') { [self.ctrl toggleSearch]; } // ⌘Space
-  else if (c == NSUpArrowFunctionKey) { [self.ctrl moveSelRow:-1]; }
-  else if (c == NSDownArrowFunctionKey) { [self.ctrl moveSelRow:1]; }
+  else if (c == NSUpArrowFunctionKey) { [self.ctrl moveSel:-1]; }
+  else if (c == NSDownArrowFunctionKey) { [self.ctrl moveSel:1]; }
   else if (c == NSLeftArrowFunctionKey) { [self.ctrl moveSel:-1]; }
   else if (c == NSRightArrowFunctionKey) { [self.ctrl moveSel:1]; }
   else if (c == NSCarriageReturnCharacter || c == NSEnterCharacter || c == 10) { [self.ctrl openSelected:nil]; }
@@ -2589,8 +2589,8 @@ static NSString *ResolveAppPath(NSString *target) {
   if (control != self.searchField) return NO;
   if (selector == @selector(cancelOperation:)) { [self closeSearch]; return YES; }
   if (selector == @selector(insertNewline:)) { if (self.rows.count) [self openSelected:nil]; return YES; }
-  if (selector == @selector(moveDown:)) { [self moveSelRow:1]; return YES; }
-  if (selector == @selector(moveUp:)) { [self moveSelRow:-1]; return YES; }
+  if (selector == @selector(moveDown:)) { [self moveSel:1]; return YES; }
+  if (selector == @selector(moveUp:)) { [self moveSel:-1]; return YES; }
   return NO;
 }
 
