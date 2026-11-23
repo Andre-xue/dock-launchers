@@ -761,7 +761,9 @@ static NSColor *ThemeSel(NSInteger t) {
   return NO;
 }
 - (NSView *)hitTest:(NSPoint)point {
-  return NSPointInRect(point, self.bounds) ? self : [super hitTest:point];
+  // point 是相对父视图（listContainer）的坐标，必须和自己的 frame 比较；
+  // 用 bounds 会让所有行都命中左上角单元格，并最终选中最后一行。
+  return NSPointInRect(point, self.frame) ? self : [super hitTest:point];
 }
 - (void)drawRect:(NSRect)dirtyRect {
   if (self.selected && !self.iconMode) {
@@ -2163,6 +2165,7 @@ static NSString *ResolveAppPath(NSString *target) {
     [self.multiSel addObject:@(idx)];
     self.sel = idx;
   }
+  if (getenv("DOCKLAUNCHER_TEST_CLICKLOG")) fprintf(stderr, "CLICK idx=%ld sel=%ld target=%s\n", (long)idx, (long)self.sel, [self.items[idx][@"target"] UTF8String]);
   [self refreshRowSelectionVisuals];
 }
 
@@ -2401,6 +2404,7 @@ static NSString *ResolveAppPath(NSString *target) {
 - (void)openSelected:(id)sender {
   if (self.items.count == 0) return;
   NSString *target = self.items[self.sel][@"target"];
+  if (getenv("DOCKLAUNCHER_TEST_CLICKLOG")) fprintf(stderr, "OPEN sel=%ld target=%s label=%s\n", (long)self.sel, [target UTF8String], [self.items[self.sel][@"label"] UTF8String]);
   NSTask *task = [[NSTask alloc] init];
   task.launchPath = @"/usr/bin/open";
   if ([target hasPrefix:@"/"]) task.arguments = @[target];
