@@ -22,6 +22,7 @@
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
+#import "DLUpdateEngine.h"
 typedef void (*DLMRInfoFn)(dispatch_queue_t, void (^)(CFDictionaryRef info));
 // 有些终端/IDE/Electron 宿主会把 ELECTRON_RUN_AS_NODE=1、NODE_OPTIONS 之类变量留在环境里。
 // 只要这些变量传到被启动的 Electron 应用，它就会以 Node 模式运行并立刻 exit(0)——
@@ -522,6 +523,39 @@ static NSColor *DLRowBackground(void) {
 - (BOOL)isFlipped { return YES; }
 @end
 
+static BOOL DLDefaultBool(NSString *key, BOOL fallback) {
+  id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+  return v ? [v boolValue] : fallback;
+}
+
+static NSString *DLPinyinSortKey(NSString *name) {
+  if (!name.length) return @"";
+  NSMutableString *m = [name mutableCopy];
+  CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformToLatin, false);
+  CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformStripDiacritics, false);
+  return [m lowercaseString];
+}
+
+@interface DLBadgeDot : NSView
+@property (assign) NSInteger count;
+@end
+@implementation DLBadgeDot
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)p { return nil; }
+- (void)drawRect:(NSRect)dirtyRect {
+  if (self.count <= 0) return;
+  NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
+  NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:r.size.height/2 yRadius:r.size.height/2];
+  [[NSColor systemRedColor] setFill];
+  [p fill];
+  NSString *s = self.count > 99 ? @"99+" : [NSString stringWithFormat:@"%ld", (long)self.count];
+  NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:9 weight:NSFontWeightBold],
+                          NSForegroundColorAttributeName: [NSColor whiteColor]};
+  NSSize sz = [s sizeWithAttributes:attrs];
+  [s drawAtPoint:NSMakePoint(NSMidX(self.bounds)-sz.width/2, NSMidY(self.bounds)-sz.height/2) withAttributes:attrs];
+}
+@end
+
 @interface Sparkline : NSView
 @property (strong) NSMutableArray<NSNumber *> *values;
 @property (strong) NSColor *lineColor;
@@ -599,6 +633,8 @@ static NSFont *DLDisplayFont(CGFloat size, BOOL bold) {
 @property (copy) void (^onSegment)(NSInteger index);
 @property (copy) void (^onCenter)(BOOL doubleClick);
 @property NSInteger hovered;
+@property NSInteger updateCount;
+- (void)setUpdateCount:(NSInteger)count;
 @end
 
 @implementation DLCircularMenuView
@@ -686,9 +722,40 @@ static NSFont *DLDisplayFont(CGFloat size, BOOL bold) {
   CGFloat cr = [self centerRadius];
   NSBezierPath *centerPath = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(c.x-cr, c.y-cr, cr*2, cr*2)];
   [[NSColor controlAccentColor] setFill]; [centerPath fill];
-  NSImage *appIcon = [NSApp applicationIconImage];
-  if (appIcon) [appIcon drawInRect:NSMakeRect(c.x-26, c.y-26, 52, 52) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+  NSImage *sym = [NSImage imageWithSystemSymbolName:@"arrow.down.circle.fill" accessibilityDescription:@"应用更新"];
+  NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:46 weight:NSFontWeightSemibold];
+  sym = [sym imageWithSymbolConfiguration:cfg];
+  if (sym) {
+    NSImage *white = [NSImage imageWithSize:NSMakeSize(52, 52) flipped:NO drawingHandler:^BOOL(NSRect r) {
+      [sym drawInRect:r fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+      [[NSColor whiteColor] set];
+      NSRectFillUsingOperation(r, NSCompositingOperationSourceAtop);
+      return YES;
+    }];
+    [white drawInRect:NSMakeRect(c.x-24, c.y-24, 48, 48) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+  }
+  if (self.updateCount > 0) {
+    CGFloat br = 13;
+    NSRect brr = NSMakeRect(c.x + 14, c.y + 14, br * 2, br * 2);
+    [[NSColor systemRedColor] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:brr] fill];
+    NSString *t = self.updateCount > 99 ? @"99+" : [NSString stringWithFormat:@"%ld", (long)self.updateCount];
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init]; ps.alignment = NSTextAlignmentCenter;
+    NSDictionary *at = @{NSFontAttributeName:[NSFont systemFontOfSize:(self.updateCount > 9 ? 9.5 : 12) weight:NSFontWeightBold], NSForegroundColorAttributeName:[NSColor whiteColor], NSParagraphStyleAttributeName:ps};
+    [t drawInRect:NSMakeRect(brr.origin.x - 4, brr.origin.y + 5, brr.size.width + 8, 16) withAttributes:at];
+  }
 }
+- (void)setUpdateCount:(NSInteger)count {
+  if (_updateCount == count) return;
+  _updateCount = count;
+  [self setNeedsDisplay:YES];
+}
+@end
+
+@interface DLEscWindow : NSWindow
+@end
+@implementation DLEscWindow
+- (void)cancelOperation:(id)sender { [self performClose:nil]; }
 @end
 
 @interface DLDropScrollView : NSScrollView
@@ -1482,9 +1549,24 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property (strong) ColorHoverButton *sidebarToggle;
 @property BOOL sidebarCollapsed;
 @property (strong) NSView *content;
-@property (strong) NSButton *sideLive, *sideGroups, *sideAI, *sideDisk, *sideUninstall, *sideSettings;
+@property (strong) NSButton *sideLive, *sideGroups, *sideAI, *sideDisk, *sideUninstall, *sideUpdate, *sideSettings;
 @property NSInteger section;
-@property (strong) NSView *liveView, *groupsView, *uninstallView, *settingsView;
+@property (strong) NSView *liveView, *groupsView, *uninstallView, *settingsView, *updateView;
+@property (strong) NSScrollView *updateScroll;
+@property (strong) FlippedView *updateListContainer;
+@property (strong) NSTextField *updateSummaryLabel;
+@property (strong) NSButton *updateAutoCheckCheck, *updateAutoInstallCheck;
+@property (strong) NSPopUpButton *updateIntervalPopup;
+@property (strong) NSView *updateGroupBar;
+@property (copy) NSString *updateSelectedGroup;
+@property (strong) NSSearchField *updateSearchField;
+@property (strong) NSPopUpButton *updateSortPopup;
+@property NSInteger updateSortMode;
+@property (strong) DLBadgeDot *updateNavBadge;
+@property (strong) NSTimer *appUpdateTimer;
+@property (strong) NSWindow *updatePanelWindow;
+@property (strong) FlippedView *updatePanelList;
+@property (strong) NSTextField *updatePanelSummary;
 @property (strong) NSMutableSet *builtSections;
 @property (strong) QuickPanelController *quickPanel;
 @property NSInteger alertCPUCount, alertMemCount;
@@ -2216,6 +2298,7 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property (strong) NSMutableDictionary<NSString *, NSString *> *appWatchVersions;
 @property (strong) NSMutableSet<NSString *> *appWatchUpdateMutedPaths;
 @property (strong) NSMutableArray<NSDictionary *> *appWatchUpdatePending;
+@property (strong) NSMutableDictionary<NSString *, NSNumber *> *appWatchSelfUpdated;
 @property (strong) NSButton *autoGroupNewAppsCheck;
 @property (strong) NSButton *appWatchUpdateCheck;
 @property BOOL appWatchPrompting;
@@ -3639,6 +3722,7 @@ static void HideDockHoverTip(void) {
   }
   [NSWindow setAllowsAutomaticWindowTabbing:NO];
   [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(dlWindowBecameKey:) name:NSWindowDidBecomeKeyNotification object:nil];
+  [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(dlAppUpdatedByEngine:) name:@"DockLaunchersAppUpdated" object:nil];
   [self applyWindowChrome:self.window];
   self.sampleSeconds = 2;
   self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -3690,6 +3774,7 @@ static void HideDockHoverTip(void) {
     [self unregisterHiddenAppsFromLaunchServices];
   }];
   [self startGroupBadgeTimer];
+  [self installAppUpdateEngine];
   [self installShelfServiceWorkflowIfNeeded];
   [self startShelfInboxTimer];
   [self startWindowSnapMonitor];
@@ -4042,20 +4127,22 @@ static void HideDockHoverTip(void) {
   BOOL collapse = !self.sidebarCollapsed;
   self.sidebarCollapsed = collapse;
   __weak typeof(self) weakSelf = self;
-  NSArray *nav = @[self.sideLive, self.sideGroups, self.sideAI, self.sideDisk, self.sideUninstall, self.sideSettings];
-  NSArray *navTitles = @[@"实时数据", @"Dock 分组", @"AI 管理", @"磁盘分析", @"应用卸载", @"设置"];
+  NSArray *nav = @[self.sideLive, self.sideGroups, self.sideAI, self.sideDisk, self.sideUninstall, self.sideUpdate, self.sideSettings];
+  NSArray *navTitles = @[@"实时数据", @"Dock 分组", @"AI 管理", @"磁盘分析", @"应用卸载", @"App 更新", @"设置"];
+  self.updateNavBadge.hidden = collapse;
+  if (!collapse) self.updateNavBadge.frame = NSMakeRect(186, 521 - 5 * 77.0 + 16, 24, 16);
   for (NSInteger i = 0; i < nav.count; i++) {
     NSButton *b = nav[i];
     if (collapse) {
       b.title = @"";
       b.imagePosition = NSImageOnly;
       b.alignment = NSTextAlignmentCenter;
-      b.frame = NSMakeRect(4, 523 - i * 92.4, 36, 36);
+      b.frame = NSMakeRect(4, 523 - i * 70.0, 36, 36);
     } else {
       b.title = navTitles[i];
       b.imagePosition = NSImageLeft;
       b.alignment = NSTextAlignmentLeft;
-      b.frame = NSMakeRect(14, 521 - i * 92.4, 212, 40);
+      b.frame = NSMakeRect(14, 521 - i * 77.0, 212, 48);
     }
   }
   if (collapse) {
@@ -4453,8 +4540,8 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
   avatar.image = [self characterImage:72];
   [side addSubview:avatar];
 
-  NSArray *titles = @[@"实时数据", @"Dock 分组", @"AI 管理", @"磁盘分析", @"应用卸载", @"设置"];
-  NSArray *symbols = @[@"chart.line.uptrend.xyaxis", @"square.grid.2x2", @"sparkles", @"internaldrive", @"trash", @"gearshape"];
+  NSArray *titles = @[@"实时数据", @"Dock 分组", @"AI 管理", @"磁盘分析", @"应用卸载", @"App 更新", @"设置"];
+  NSArray *symbols = @[@"chart.line.uptrend.xyaxis", @"square.grid.2x2", @"sparkles", @"internaldrive", @"trash", @"arrow.down.circle", @"gearshape"];
   CGFloat y = 521;
   NSMutableArray *btns = [NSMutableArray array];
   for (NSInteger i = 0; i < titles.count; i++) {
@@ -4474,9 +4561,12 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
     b.toolTip = titles[i];
     [side addSubview:b];
     [btns addObject:b];
-    y -= 92.4;
+    y -= 77.0;
   }
-  self.sideLive = btns[0]; self.sideGroups = btns[1]; self.sideAI = btns[2]; self.sideDisk = btns[3]; self.sideUninstall = btns[4]; self.sideSettings = btns[5];
+  self.sideLive = btns[0]; self.sideGroups = btns[1]; self.sideAI = btns[2]; self.sideDisk = btns[3]; self.sideUninstall = btns[4]; self.sideUpdate = btns[5]; self.sideSettings = btns[6];
+  self.updateNavBadge = [[DLBadgeDot alloc] initWithFrame:NSMakeRect(186, 521 - 5 * 77.0 + 16, 24, 16)];
+  self.updateNavBadge.count = 0;
+  [side addSubview:self.updateNavBadge];
 
 
   self.sideView = side;
@@ -4582,7 +4672,10 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
       if (!self.uninstallView) { [self buildUninstallView]; [self.builtSections addObject:@4]; }
       return self.uninstallView;
     case 5:
-      if (!self.settingsView) { [self buildSettingsView]; [self.builtSections addObject:@5]; }
+      if (!self.updateView) { [self buildAppUpdateView]; [self.builtSections addObject:@5]; }
+      return self.updateView;
+    case 6:
+      if (!self.settingsView) { [self buildSettingsView]; [self.builtSections addObject:@6]; }
       return self.settingsView;
   }
   return nil;
@@ -4615,9 +4708,9 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
   self.section = idx;
   if (idx == 2 && !self.aiEntries) [self loadAIEntries];
   for (NSView *v in self.content.subviews) [v removeFromSuperview];
-  NSArray *btns = @[self.sideLive, self.sideGroups, self.sideAI, self.sideDisk, self.sideUninstall, self.sideSettings];
+  NSArray *btns = @[self.sideLive, self.sideGroups, self.sideAI, self.sideDisk, self.sideUninstall, self.sideUpdate, self.sideSettings];
   NSArray *navColors = @[[NSColor systemGreenColor], [NSColor systemYellowColor], [NSColor systemBlueColor],
-                         [NSColor systemOrangeColor], [NSColor systemPurpleColor], [NSColor systemRedColor]];
+                         [NSColor systemOrangeColor], [NSColor systemPurpleColor], [NSColor systemTealColor], [NSColor systemRedColor]];
   for (NSInteger i = 0; i < btns.count; i++) {
     NSButton *b = btns[i];
     BOOL on = (i == idx);
@@ -6234,7 +6327,8 @@ static NSColor *CardBorderForAppearance(NSAppearance *ap) {
       NSString *oldVersion = self.appWatchVersions[p];
       if (updatesOn && oldVersion.length && version.length && ![oldVersion isEqualToString:version]
           && ![self.appWatchUpdateMutedPaths containsObject:p]
-          && ![self.appWatchIgnoredPaths containsObject:p]) {
+          && ![self.appWatchIgnoredPaths containsObject:p]
+          && ![self recentlySelfUpdated:p]) {
         NSString *group = [self groupContainingAppPath:p];
         if (group.length) {
           BOOL queued = NO;
@@ -6392,6 +6486,24 @@ static NSColor *CardBorderForAppearance(NSAppearance *ap) {
   [self.appWatchPendingPaths removeObject:path];
   [self saveNewAppWatchState];
   [self promptNextAppWatchItem];
+}
+
+- (void)dlAppUpdatedByEngine:(NSNotification *)n {
+  NSString *path = n.userInfo[@"path"];
+  if (!path.length) return;
+  if (!self.appWatchSelfUpdated) self.appWatchSelfUpdated = [NSMutableDictionary dictionary];
+  self.appWatchSelfUpdated[path] = @([[NSDate date] timeIntervalSince1970]);
+}
+
+- (BOOL)recentlySelfUpdated:(NSString *)path {
+  if (!self.appWatchSelfUpdated) self.appWatchSelfUpdated = [NSMutableDictionary dictionary];
+  NSNumber *ts = self.appWatchSelfUpdated[path];
+  if (!ts) return NO;
+  if ([[NSDate date] timeIntervalSince1970] - ts.doubleValue > 180) {
+    [self.appWatchSelfUpdated removeObjectForKey:path];
+    return NO;
+  }
+  return YES;
 }
 
 - (void)promptNextAppUpdate {
@@ -12584,6 +12696,10 @@ static BOOL ValidGroupName(NSString *raw) {
 }
 
 - (void)controlTextDidChange:(NSNotification *)note {
+  if (note.object == self.updateSearchField) {
+    [self rebuildAppUpdateRows];
+    return;
+  }
   if (note.object == self.batchFindField || note.object == self.batchReplaceField || note.object == self.batchPrefixField || note.object == self.batchSuffixField) {
     [self reloadBatchRenamePreview];
     return;
@@ -19652,6 +19768,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   self.radialMenu.items = self.radialPages[self.radialPage];
   [[NSUserDefaults standardUserDefaults] setInteger:self.radialPage forKey:@"centerRadialLastPage"];
   self.radialMenu.hovered = -1;
+  self.radialMenu.updateCount = [[DLUpdateEngine sharedEngine] updateCount];
   self.radialMenu.needsDisplay = YES;
   if (self.radialPageLabel) self.radialPageLabel.stringValue = [NSString stringWithFormat:@"%ld / %ld", (long)(self.radialPage + 1), (long)self.radialPages.count];
 }
@@ -20242,6 +20359,602 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 
 - (void)closeWindowLayouts:(id)sender { [self.layoutWindow orderOut:nil]; }
 
+- (NSTimeInterval)appUpdateIntervalSeconds {
+  NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:@"centerAppUpdateInterval"];
+  if (v == 86400 || v == 604800 || v == 1209600) return (NSTimeInterval)v;
+  return 604800;
+}
+
+- (void)installAppUpdateEngine {
+  static BOOL installed = NO;
+  if (installed) return;
+  installed = YES;
+  __weak typeof(self) weakSelf = self;
+  DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
+  engine.onChange = ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
+      typeof(self) s = weakSelf;
+      if (!s) return;
+      if (s.section == 5) [s rebuildAppUpdateRows];
+      [s refreshAppUpdateUI];
+      [s refreshAppUpdatePanel];
+    });
+  };
+  engine.onLog = ^(NSString *line) { NSLog(@"[AppUpdate] %@", line); };
+  self.appUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:300.0 repeats:YES block:^(NSTimer *t) {
+    [weakSelf appUpdateTick];
+  }];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [weakSelf appUpdateTick];
+  });
+}
+
+- (void)appUpdateTick {
+  if (!DLDefaultBool(@"centerAppUpdateAutoCheck", YES)) return;
+  DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
+  if (engine.busy) return;
+  NSTimeInterval last = [[NSUserDefaults standardUserDefaults] doubleForKey:@"centerAppUpdateLastCheck"];
+  if (last > 0 && ([[NSDate date] timeIntervalSince1970] - last) < [self appUpdateIntervalSeconds]) return;
+  [self runAppUpdateCheck];
+}
+
+- (void)runAppUpdateCheck {
+  DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
+  if (engine.busy) return;
+  if ([engine snapshotItems].count == 0) [engine reloadItems];
+  __weak typeof(self) weakSelf = self;
+  [engine checkForUpdatesWithCompletion:^{
+    [[NSUserDefaults standardUserDefaults] setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"centerAppUpdateLastCheck"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if ([[DLUpdateEngine sharedEngine] updateCount] > 0) weakSelf.updateSelectedGroup = @"__updates__";
+      [weakSelf rebuildAppUpdateRows];
+      [weakSelf refreshAppUpdateUI];
+      if (DLDefaultBool(@"centerAppUpdateAutoInstall", NO) && [[DLUpdateEngine sharedEngine] updateCount] > 0) {
+        [weakSelf appUpdateInstallAll:nil];
+      }
+    });
+  }];
+  [self refreshAppUpdateUI];
+}
+
+- (void)appUpdateCheckNow:(id)sender {
+  [self runAppUpdateCheck];
+  [self showToast:@"正在检查 App 更新…"];
+}
+
+- (void)appUpdateInstallAll:(id)sender {
+  DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
+  if (engine.busy) return;
+  if ([engine updateCount] <= 0) { [self showToast:@"没有可更新的 App"]; return; }
+  __weak typeof(self) weakSelf = self;
+  [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf rebuildAppUpdateRows];
+      [weakSelf refreshAppUpdateUI];
+      [weakSelf showToast:[NSString stringWithFormat:@"更新完成：成功 %ld 个，失败 %ld 个", (long)ok, (long)failed]];
+    });
+  }];
+}
+
+- (void)toggleAppUpdateAutoCheck:(NSButton *)sender {
+  BOOL on = sender.state == NSControlStateValueOn;
+  [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"centerAppUpdateAutoCheck"];
+  [[NSUserDefaults standardUserDefaults] synchronize];
+  if (on) [self appUpdateTick];
+}
+
+- (void)toggleAppUpdateAutoInstall:(NSButton *)sender {
+  BOOL on = sender.state == NSControlStateValueOn;
+  [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"centerAppUpdateAutoInstall"];
+  [[NSUserDefaults standardUserDefaults] synchronize];
+  if (on && [[DLUpdateEngine sharedEngine] updateCount] > 0) [self appUpdateInstallAll:nil];
+}
+
+- (void)appUpdateIntervalChanged:(NSPopUpButton *)sender {
+  NSArray *vals = @[@(86400), @(604800), @(1209600)];
+  NSInteger i = sender.indexOfSelectedItem;
+  NSInteger v = (i >= 0 && i < (NSInteger)vals.count) ? [vals[i] integerValue] : 604800;
+  [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"centerAppUpdateInterval"];
+  [[NSUserDefaults standardUserDefaults] synchronize];
+  [self showToast:[NSString stringWithFormat:@"更新检查频率：%@", sender.titleOfSelectedItem]];
+  [self appUpdateTick];
+}
+
+- (void)buildAppUpdateView {
+  NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0,0,750,660)];
+  NSTextField *h = [self label:@"App 更新" size:24 bold:YES color:nil];
+  h.frame = NSMakeRect(24, 606, 300, 30); [v addSubview:h];
+  NSTextField *sub = [self label:@"检查 Dock 分组里的 App，并从各自的来源完成更新" size:11 bold:NO color:[NSColor secondaryLabelColor]];
+  sub.frame = NSMakeRect(24, 584, 460, 18); [v addSubview:sub];
+
+  self.updateSummaryLabel = [self label:@"尚未检查" size:10 bold:NO color:[NSColor tertiaryLabelColor]];
+  self.updateSummaryLabel.alignment = NSTextAlignmentRight;
+  self.updateSummaryLabel.frame = NSMakeRect(460, 588, 266, 16);
+  [v addSubview:self.updateSummaryLabel];
+
+  NSView *card = [self cardAt:NSMakeRect(18, 470, 714, 96)];
+  card.layer.cornerRadius = 12;
+  [v addSubview:card];
+
+  ColorHoverButton *checkNow = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(14, 52, 104, 30)];
+  checkNow.title = @"立即检查";
+  checkNow.hoverColor = [NSColor systemBlueColor];
+  checkNow.target = self; checkNow.action = @selector(appUpdateCheckNow:);
+  [checkNow applyColor:[NSColor controlAccentColor] textColor:[NSColor whiteColor]];
+  [card addSubview:checkNow];
+
+  ColorHoverButton *updateAll = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(126, 52, 104, 30)];
+  updateAll.title = @"全部更新";
+  updateAll.hoverColor = [NSColor systemGreenColor];
+  updateAll.target = self; updateAll.action = @selector(appUpdateInstallAll:);
+  [updateAll applyColor:DLButtonBackground() textColor:[NSColor labelColor]];
+  [card addSubview:updateAll];
+
+  self.updateAutoCheckCheck = [NSButton checkboxWithTitle:@"自动检查" target:self action:@selector(toggleAppUpdateAutoCheck:)];
+  self.updateAutoCheckCheck.state = DLDefaultBool(@"centerAppUpdateAutoCheck", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.updateAutoCheckCheck.frame = NSMakeRect(252, 56, 96, 24);
+  self.updateAutoCheckCheck.toolTip = @"按所选频率在后台检查更新";
+  [card addSubview:self.updateAutoCheckCheck];
+
+  NSTextField *freqLabel = [self label:@"频率" size:11 bold:NO color:[NSColor secondaryLabelColor]];
+  freqLabel.frame = NSMakeRect(352, 58, 32, 18);
+  [card addSubview:freqLabel];
+
+  self.updateIntervalPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(384, 54, 96, 26) pullsDown:NO];
+  [self.updateIntervalPopup addItemsWithTitles:@[@"每天", @"每周", @"每两周"]];
+  NSInteger iv = (NSInteger)[self appUpdateIntervalSeconds];
+  [self.updateIntervalPopup selectItemAtIndex:iv == 86400 ? 0 : (iv == 1209600 ? 2 : 1)];
+  self.updateIntervalPopup.target = self; self.updateIntervalPopup.action = @selector(appUpdateIntervalChanged:);
+  [card addSubview:self.updateIntervalPopup];
+
+  self.updateAutoInstallCheck = [NSButton checkboxWithTitle:@"自动安装" target:self action:@selector(toggleAppUpdateAutoInstall:)];
+  self.updateAutoInstallCheck.state = DLDefaultBool(@"centerAppUpdateAutoInstall", NO) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.updateAutoInstallCheck.frame = NSMakeRect(492, 56, 96, 24);
+  self.updateAutoInstallCheck.toolTip = @"检查到更新时自动下载、安装并重启应用";
+  [card addSubview:self.updateAutoInstallCheck];
+
+  self.updateGroupBar = [[NSView alloc] initWithFrame:NSMakeRect(18, 428, 714, 30)];
+  [v addSubview:self.updateGroupBar];
+
+  self.updateSearchField = [[NSSearchField alloc] initWithFrame:NSMakeRect(18, 392, 300, 26)];
+  self.updateSearchField.placeholderString = @"搜索应用名称";
+  self.updateSearchField.appearance = NSApp.effectiveAppearance;
+  self.updateSearchField.delegate = self;
+  [v addSubview:self.updateSearchField];
+
+  self.updateSortPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(600, 390, 132, 26) pullsDown:NO];
+  [self.updateSortPopup addItemsWithTitles:@[@"按字母排序", @"按更新优先"]];
+  [self.updateSortPopup selectItemAtIndex:0];
+  self.updateSortPopup.target = self; self.updateSortPopup.action = @selector(appUpdateSortChanged:);
+  [v addSubview:self.updateSortPopup];
+
+  self.updateScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(18, 16, 714, 366)];
+  self.updateScroll.drawsBackground = NO;
+  self.updateScroll.hasVerticalScroller = YES;
+  self.updateScroll.autohidesScrollers = YES;
+  self.updateScroll.borderType = NSNoBorder;
+  self.updateListContainer = [[FlippedView alloc] initWithFrame:NSMakeRect(0,0,714,366)];
+  self.updateScroll.documentView = self.updateListContainer;
+  [v addSubview:self.updateScroll];
+
+  self.updateView = v;
+  [self installAppUpdateEngine];
+  DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
+  if ([engine snapshotItems].count == 0) [engine reloadItems];
+  [self rebuildAppUpdateRows];
+  [self refreshAppUpdateUI];
+}
+
+- (NSColor *)appUpdateSourceColor:(DLUpdateSource)src {
+  switch (src) {
+    case DLUpdateSourceSparkle: return [NSColor systemBlueColor];
+    case DLUpdateSourceHomebrew: return [NSColor systemOrangeColor];
+    case DLUpdateSourceAppStore: return [NSColor systemGreenColor];
+    default: return [NSColor tertiaryLabelColor];
+  }
+}
+
+- (NSArray<NSString *> *)appUpdateGroupOrder {
+  return @[@"工作", @"聊天", @"外网", @"影音", @"Ai", @"Docker", @"工具", @"未分组"];
+}
+
+- (NSString *)appUpdatePrimaryGroupForItem:(DLUpdateItem *)item {
+  NSString *g = [item.groupsText componentsSeparatedByString:@" · "].firstObject;
+  return g.length ? g : @"未分组";
+}
+
+- (BOOL)appUpdateItem:(DLUpdateItem *)item isInGroup:(NSString *)group {
+  if (!group.length) return NO;
+  for (NSString *g in [item.groupsText componentsSeparatedByString:@" · "]) if ([g isEqualToString:group]) return YES;
+  return NO;
+}
+
+- (void)rebuildAppUpdateGroupButtonsWithItems:(NSArray<DLUpdateItem *> *)items {
+  if (!self.updateGroupBar) return;
+  for (NSView *sv in [self.updateGroupBar.subviews copy]) [sv removeFromSuperview];
+  NSMutableSet<NSString *> *present = [NSMutableSet set];
+  for (DLUpdateItem *it in items) {
+    for (NSString *g in [it.groupsText componentsSeparatedByString:@" · "]) if (g.length) [present addObject:g];
+  }
+  NSArray<NSString *> *order = [self appUpdateGroupOrder];
+  NSMutableArray<NSString *> *groups = [NSMutableArray array];
+  for (NSString *g in order) if ([present containsObject:g]) [groups addObject:g];
+  for (NSString *g in [[present allObjects] sortedArrayUsingSelector:@selector(localizedCompare:)]) if (![groups containsObject:g]) [groups addObject:g];
+  if ([groups containsObject:@"未分组"]) { [groups removeObject:@"未分组"]; [groups addObject:@"未分组"]; }
+  NSInteger hot = [[DLUpdateEngine sharedEngine] updateCount];
+  if (!self.updateSelectedGroup.length) self.updateSelectedGroup = hot > 0 ? @"__updates__" : (groups.firstObject ?: @"工作");
+  if (![groups containsObject:self.updateSelectedGroup] &&
+      !([self.updateSelectedGroup isEqualToString:@"__updates__"] && hot > 0)) {
+    self.updateSelectedGroup = groups.firstObject ?: @"工作";
+  }
+  BOOL searching = self.updateSearchField.stringValue.length > 0;
+  CGFloat x = 0;
+  NSFont *f = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+  if (hot > 0) {
+    NSString *title = [NSString stringWithFormat:@"可更新 %ld", (long)hot];
+    CGFloat w = MAX(52, [title sizeWithAttributes:@{NSFontAttributeName: f}].width + 24);
+    ColorHoverButton *gb = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(x, 1, w, 27)];
+    gb.title = title;
+    gb.tag = 9999;
+    gb.target = self; gb.action = @selector(appUpdateGroupClicked:);
+    BOOL sel = !searching && [self.updateSelectedGroup isEqualToString:@"__updates__"];
+    [gb applyColor:(sel ? [NSColor systemRedColor] : DLButtonBackground()) textColor:(sel ? [NSColor whiteColor] : [NSColor systemRedColor])];
+    [self.updateGroupBar addSubview:gb];
+    x += w + 7;
+  }
+  for (NSString *g in groups) {
+    CGFloat w = MAX(44, [g sizeWithAttributes:@{NSFontAttributeName: f}].width + 24);
+    if (x + w > 714) break;
+    ColorHoverButton *gb = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(x, 1, w, 27)];
+    gb.title = g;
+    gb.target = self; gb.action = @selector(appUpdateGroupClicked:);
+    BOOL sel = !searching && [g isEqualToString:self.updateSelectedGroup];
+    [gb applyColor:(sel ? [NSColor controlAccentColor] : DLButtonBackground()) textColor:(sel ? [NSColor whiteColor] : [NSColor secondaryLabelColor])];
+    [self.updateGroupBar addSubview:gb];
+    x += w + 7;
+  }
+}
+
+- (void)appUpdateGroupClicked:(ColorHoverButton *)sender {
+  self.updateSelectedGroup = sender.title;
+  if (self.updateSearchField.stringValue.length) self.updateSearchField.stringValue = @"";
+  [self rebuildAppUpdateRows];
+}
+
+- (void)appUpdateSortChanged:(id)sender {
+  self.updateSortMode = self.updateSortPopup.indexOfSelectedItem;
+  [self rebuildAppUpdateRows];
+}
+
+- (void)rebuildAppUpdateRows {
+  if (!self.updateListContainer) return;
+  for (NSView *sv in [self.updateListContainer.subviews copy]) [sv removeFromSuperview];
+  NSArray *items = [[DLUpdateEngine sharedEngine] snapshotItems];
+  [self rebuildAppUpdateGroupButtonsWithItems:items];
+  NSString *query = [self.updateSearchField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  BOOL searching = query.length > 0;
+  NSMutableArray<DLUpdateItem *> *rows = [NSMutableArray array];
+  BOOL updatingTab = [self.updateSelectedGroup isEqualToString:@"__updates__"];
+  for (DLUpdateItem *it in items) {
+    if (updatingTab && !(it.hasUpdate && !it.skipped)) continue;
+    if (!searching && !updatingTab && ![self appUpdateItem:it isInGroup:self.updateSelectedGroup]) continue;
+    if (searching) {
+      NSString *plainQuery = [[query stringByReplacingOccurrencesOfString:@"'" withString:@""] stringByReplacingOccurrencesOfString:@" " withString:@""];
+      BOOL hit = [it.name localizedCaseInsensitiveContainsString:query] ||
+                 [it.groupsText localizedCaseInsensitiveContainsString:query] ||
+                 [it.path localizedCaseInsensitiveContainsString:query] ||
+                 (plainQuery.length && [DLPinyinSortKey(it.name) containsString:[plainQuery lowercaseString]]);
+      if (!hit) continue;
+    }
+    [rows addObject:it];
+  }
+  [rows sortUsingComparator:^NSComparisonResult(DLUpdateItem *a, DLUpdateItem *b) {
+    if (self.updateSortMode == 1) {
+      BOOL au = (a.hasUpdate && !a.skipped), bu = (b.hasUpdate && !b.skipped);
+      if (au != bu) return au ? NSOrderedAscending : NSOrderedDescending;
+    }
+    return [DLPinyinSortKey(a.name) compare:DLPinyinSortKey(b.name)];
+  }];
+  if (!rows.count) {
+    NSString *emptyText = searching ? @"没有匹配的应用" : (updatingTab ? @"所有应用都是最新版本" : @"这个分组里没有应用");
+    NSTextField *empty = [self label:emptyText size:12 bold:NO color:[NSColor tertiaryLabelColor]];
+    empty.alignment = NSTextAlignmentCenter;
+    empty.frame = NSMakeRect(6, 40, 702, 20);
+    [self.updateListContainer addSubview:empty];
+    self.updateListContainer.frame = NSMakeRect(0, 0, 714, 366);
+    return;
+  }
+  CGFloat stride = 58.0, y = 0;
+  for (DLUpdateItem *item in rows) {
+    NSView *row = [self appUpdateRowForItem:item width:702 height:52];
+    row.frame = NSMakeRect(6, y, 702, 52);
+    [self.updateListContainer addSubview:row];
+    y += stride;
+  }
+  self.updateListContainer.frame = NSMakeRect(0, 0, 714, MAX(366, y + 6));
+}
+
+- (NSView *)appUpdateRowForItem:(DLUpdateItem *)item width:(CGFloat)w height:(CGFloat)h {
+  NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+  row.wantsLayer = YES;
+  row.layer.cornerRadius = 9;
+  row.layer.backgroundColor = CardBackgroundForAppearance(NSApp.effectiveAppearance).CGColor;
+  BOOL hot = item.hasUpdate && !item.skipped;
+  if (hot) {
+    row.layer.borderWidth = 1;
+    row.layer.borderColor = [[NSColor systemRedColor] colorWithAlphaComponent:0.35].CGColor;
+  }
+  NSImage *icon = item.icon;
+  if (!icon && item.path.length) icon = [[NSWorkspace sharedWorkspace] iconForFile:item.path];
+  NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 9, 34, 34)];
+  iv.image = icon;
+  iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+  [row addSubview:iv];
+
+  NSTextField *name = [self label:item.name ?: @"未知应用" size:13 bold:YES color:nil];
+  name.frame = NSMakeRect(56, 7, 286, 18);
+  name.lineBreakMode = NSLineBreakByTruncatingTail;
+  [row addSubview:name];
+
+  NSString *verText = nil;
+  BOOL checked = ![item.detail isEqualToString:@"尚未检查"];
+  if (item.hasUpdate) {
+    NSString *iv = item.installedVersion.length ? item.installedVersion : @"?";
+    NSString *av = item.availableVersion.length ? item.availableVersion : @"";
+    BOOL buildDiff = item.installedBuild.length && item.availableBuild.length && ![item.installedBuild isEqualToString:item.availableBuild];
+    if ([iv isEqualToString:av] && buildDiff) verText = [NSString stringWithFormat:@"%@ · 构建 %@  →  %@", iv, item.installedBuild, item.availableBuild];
+    else verText = [NSString stringWithFormat:@"%@  →  %@", iv, av];
+  }
+  else if (item.installedVersion.length) verText = checked ? [NSString stringWithFormat:@"%@  ·  已是最新", item.installedVersion] : item.installedVersion;
+  else verText = checked ? @"版本未知" : @"尚未检查";
+  NSTextField *ver = [self label:verText size:10.5 bold:NO color:[NSColor secondaryLabelColor]];
+  ver.frame = NSMakeRect(56, 28, 286, 16);
+  ver.lineBreakMode = NSLineBreakByTruncatingTail;
+  [row addSubview:ver];
+
+  NSTextField *src = [self label:item.sourceText size:9.5 bold:YES color:[self appUpdateSourceColor:item.source]];
+  src.frame = NSMakeRect(350, 7, 110, 16);
+  [row addSubview:src];
+
+  NSString *detailText = item.detail;
+  if ([detailText isEqualToString:item.sourceText] || [detailText isEqualToString:@"尚未检查"]) detailText = nil;
+  if ((self.updateSearchField.stringValue.length || [self.updateSelectedGroup isEqualToString:@"__updates__"]) && item.groupsText.length) {
+    detailText = detailText.length ? [NSString stringWithFormat:@"%@ · %@", item.groupsText, detailText] : item.groupsText;
+  }
+  if (detailText.length) {
+    NSTextField *d = [self label:detailText size:9.5 bold:NO color:[NSColor tertiaryLabelColor]];
+    d.frame = NSMakeRect(350, 28, 190, 16);
+    d.lineBreakMode = NSLineBreakByTruncatingTail;
+    [row addSubview:d];
+  }
+
+  BOOL canUpdate = item.hasUpdate && item.autoInstallable;
+  NSString *btnTitle = item.installing ? @"更新中…" : (canUpdate ? @"更新" : @"打开");
+  ColorHoverButton *btn = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(w - 118, 12, 70, 28)];
+  btn.title = btnTitle;
+  btn.hoverColor = canUpdate ? [NSColor systemGreenColor] : [NSColor systemBlueColor];
+  btn.target = self; btn.action = @selector(appUpdateRowAction:);
+  objc_setAssociatedObject(btn, "DLUpdateActionItem", item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [btn applyColor:(canUpdate ? [NSColor systemGreenColor] : DLButtonBackground()) textColor:(canUpdate ? [NSColor whiteColor] : [NSColor labelColor])];
+  if (item.installing) btn.enabled = NO;
+  [row addSubview:btn];
+
+  if (item.hasUpdate) {
+    ColorHoverButton *skip = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(w - 42, 12, 36, 28)];
+    skip.title = item.skipped ? @"恢复" : @"忽略";
+    skip.hoverColor = [NSColor systemOrangeColor];
+    skip.target = self; skip.action = @selector(appUpdateSkipAction:);
+    objc_setAssociatedObject(skip, "DLUpdateSkipItem", item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [skip applyColor:DLButtonBackground() textColor:[NSColor secondaryLabelColor]];
+    [row addSubview:skip];
+  }
+  return row;
+}
+
+- (void)appUpdateRowAction:(ColorHoverButton *)sender {
+  DLUpdateItem *item = objc_getAssociatedObject(sender, "DLUpdateActionItem");
+  if (!item || item.installing) return;
+  if (item.hasUpdate && item.autoInstallable) {
+    [self rebuildAppUpdateRows];
+    __weak typeof(self) weakSelf = self;
+    [[DLUpdateEngine sharedEngine] installItem:item completion:^(BOOL ok, NSString *message) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        item.installing = NO;
+        [weakSelf rebuildAppUpdateRows];
+        [weakSelf refreshAppUpdateUI];
+        if (message.length) [weakSelf showToast:message];
+      });
+    }];
+  } else if (item.path.length) {
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:item.path]];
+  }
+}
+
+- (void)appUpdateSkipAction:(ColorHoverButton *)sender {
+  DLUpdateItem *item = objc_getAssociatedObject(sender, "DLUpdateSkipItem");
+  if (!item) return;
+  [[DLUpdateEngine sharedEngine] setSkipped:!item.skipped forItem:item];
+  [self rebuildAppUpdateRows];
+  [self refreshAppUpdateUI];
+}
+
+- (void)refreshAppUpdateUI {
+  NSInteger n = [[DLUpdateEngine sharedEngine] updateCount];
+  if (self.radialMenu) {
+    self.radialMenu.updateCount = n;
+    [self.radialMenu setNeedsDisplay:YES];
+  }
+  if (self.updateNavBadge) {
+    self.updateNavBadge.count = n;
+    [self.updateNavBadge setNeedsDisplay:YES];
+  }
+  if (!self.updateSummaryLabel) return;
+  BOOL checkedAny = NO;
+  for (DLUpdateItem *it in [[DLUpdateEngine sharedEngine] snapshotItems]) if (![it.detail isEqualToString:@"尚未检查"]) { checkedAny = YES; break; }
+  NSTimeInterval last = [[NSUserDefaults standardUserDefaults] doubleForKey:@"centerAppUpdateLastCheck"];
+  NSString *when = @"尚未检查";
+  if (last > 0 && checkedAny) {
+    NSTimeInterval d = [[NSDate date] timeIntervalSince1970] - last;
+    if (d < 60) when = @"上次检查 刚刚";
+    else if (d < 3600) when = [NSString stringWithFormat:@"上次检查 %ld 分钟前", (long)(d/60)];
+    else if (d < 86400) when = [NSString stringWithFormat:@"上次检查 %ld 小时前", (long)(d/3600)];
+    else when = [NSString stringWithFormat:@"上次检查 %ld 天前", (long)(d/86400)];
+  }
+  if ([DLUpdateEngine sharedEngine].busy) when = @"正在检查…";
+  if (!checkedAny) self.updateSummaryLabel.stringValue = when;
+  else self.updateSummaryLabel.stringValue = n > 0 ? [NSString stringWithFormat:@"%@ · %ld 个可更新", when, (long)n] : [NSString stringWithFormat:@"%@ · 暂无更新", when];
+}
+
+- (void)showAppUpdatePanel {
+  if (!self.updatePanelWindow) [self buildAppUpdatePanel];
+  [self refreshAppUpdatePanel];
+  [self forceWindowToFront:self.updatePanelWindow];
+  DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
+  NSTimeInterval last = [[NSUserDefaults standardUserDefaults] doubleForKey:@"centerAppUpdateLastCheck"];
+  NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+  if (!engine.busy && (last <= 0 || now - last > 120)) [self runAppUpdateCheck];
+}
+
+- (void)buildAppUpdatePanel {
+  DLEscWindow *w = [[DLEscWindow alloc] initWithContentRect:NSMakeRect(0,0,520,520) styleMask:(NSWindowStyleMaskTitled|NSWindowStyleMaskClosable) backing:NSBackingStoreBuffered defer:NO];
+  w.title = @"DockLaunchers · 应用更新";
+  w.releasedWhenClosed = NO;
+  NSView *cv = w.contentView;
+  NSTextField *h = [self label:@"应用更新" size:20 bold:YES color:nil];
+  h.frame = NSMakeRect(20, 470, 200, 26); [cv addSubview:h];
+  self.updatePanelSummary = [self label:@"尚未检查" size:9.5 bold:NO color:[NSColor secondaryLabelColor]];
+  self.updatePanelSummary.frame = NSMakeRect(20, 450, 300, 16); [cv addSubview:self.updatePanelSummary];
+  ColorHoverButton *check = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(20, 410, 92, 28)];
+  check.title = @"立即检查"; check.hoverColor = [NSColor systemBlueColor];
+  check.target = self; check.action = @selector(appUpdateCheckNow:);
+  [check applyColor:DLButtonBackground() textColor:[NSColor labelColor]]; [cv addSubview:check];
+  ColorHoverButton *all = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(118, 410, 92, 28)];
+  all.title = @"全部更新"; all.hoverColor = [NSColor systemGreenColor];
+  all.target = self; all.action = @selector(appUpdateInstallAll:);
+  [all applyColor:DLButtonBackground() textColor:[NSColor labelColor]]; [cv addSubview:all];
+  ColorHoverButton *close = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(416, 410, 84, 28)];
+  close.title = @"关闭"; close.hoverColor = [NSColor systemGrayColor];
+  close.target = self; close.action = @selector(closeAppUpdatePanel:);
+  [close applyColor:DLButtonBackground() textColor:[NSColor labelColor]]; [cv addSubview:close];
+  NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 16, 488, 382)];
+  sv.drawsBackground = NO; sv.hasVerticalScroller = YES; sv.autohidesScrollers = YES;
+  self.updatePanelList = [[FlippedView alloc] initWithFrame:NSMakeRect(0,0,468,382)];
+  sv.documentView = self.updatePanelList;
+  [cv addSubview:sv];
+  [w center];
+  self.updatePanelWindow = w;
+}
+
+- (void)closeAppUpdatePanel:(id)sender { [self.updatePanelWindow orderOut:nil]; }
+
+- (void)refreshAppUpdatePanel {
+  if (!self.updatePanelWindow || !self.updatePanelList) return;
+  for (NSView *v in [self.updatePanelList.subviews copy]) [v removeFromSuperview];
+  NSMutableArray<DLUpdateItem *> *rows = [NSMutableArray array];
+  for (DLUpdateItem *it in [[DLUpdateEngine sharedEngine] snapshotItems]) if (it.hasUpdate && !it.skipped) [rows addObject:it];
+  [rows sortUsingComparator:^NSComparisonResult(DLUpdateItem *a, DLUpdateItem *b) {
+    return [DLPinyinSortKey(a.name) compare:DLPinyinSortKey(b.name)];
+  }];
+  CGFloat y = 4;
+  for (DLUpdateItem *it in rows) {
+    NSView *row = [self updatePanelRowForItem:it width:468 height:52];
+    row.frame = NSMakeRect(0, y, 468, 52);
+    [self.updatePanelList addSubview:row];
+    y += 56;
+  }
+  if (!rows.count) {
+    NSString *t = [DLUpdateEngine sharedEngine].busy ? @"正在检查…" : @"所有应用都是最新版本";
+    NSTextField *empty = [self label:t size:12 bold:NO color:[NSColor tertiaryLabelColor]];
+    empty.alignment = NSTextAlignmentCenter;
+    empty.frame = NSMakeRect(0, 60, 468, 20);
+    [self.updatePanelList addSubview:empty];
+  }
+  self.updatePanelList.frame = NSMakeRect(0, 0, 468, MAX(382, y + 4));
+  NSInteger n = [[DLUpdateEngine sharedEngine] updateCount];
+  NSTimeInterval last = [[NSUserDefaults standardUserDefaults] doubleForKey:@"centerAppUpdateLastCheck"];
+  NSString *when = @"尚未检查";
+  if (last > 0) {
+    NSTimeInterval d = [[NSDate date] timeIntervalSince1970] - last;
+    if (d < 60) when = @"刚刚检查";
+    else if (d < 3600) when = [NSString stringWithFormat:@"%ld 分钟前检查", (long)(d/60)];
+    else if (d < 86400) when = [NSString stringWithFormat:@"%ld 小时前检查", (long)(d/3600)];
+    else when = [NSString stringWithFormat:@"%ld 天前检查", (long)(d/86400)];
+  }
+  self.updatePanelSummary.stringValue = [DLUpdateEngine sharedEngine].busy ? @"正在检查…" : [NSString stringWithFormat:@"%@ · %ld 个可更新", when, (long)n];
+}
+
+- (NSView *)updatePanelRowForItem:(DLUpdateItem *)item width:(CGFloat)w height:(CGFloat)h {
+  NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0,0,w,h)];
+  row.wantsLayer = YES; row.layer.cornerRadius = 9;
+  row.layer.backgroundColor = CardBackgroundForAppearance(NSApp.effectiveAppearance).CGColor;
+  if (item.hasUpdate && !item.skipped) {
+    row.layer.borderWidth = 1;
+    row.layer.borderColor = [[NSColor systemRedColor] colorWithAlphaComponent:0.35].CGColor;
+  }
+  NSImage *icon = item.icon ?: (item.path.length ? [[NSWorkspace sharedWorkspace] iconForFile:item.path] : nil);
+  NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 10, 32, 32)];
+  iv.image = icon; iv.imageScaling = NSImageScaleProportionallyUpOrDown; [row addSubview:iv];
+  NSTextField *name = [self label:item.name ?: @"未知应用" size:12.5 bold:YES color:nil];
+  name.frame = NSMakeRect(50, 25, 170, 17); name.lineBreakMode = NSLineBreakByTruncatingTail; [row addSubview:name];
+  NSString *vt;
+  if (item.hasUpdate) {
+    BOOL buildDiff = item.installedBuild.length && item.availableBuild.length && ![item.installedBuild isEqualToString:item.availableBuild];
+    if ([item.installedVersion isEqualToString:item.availableVersion] && buildDiff) vt = [NSString stringWithFormat:@"%@ · 构建 %@ → %@", item.installedVersion ?: @"?", item.installedBuild, item.availableBuild];
+    else vt = [NSString stringWithFormat:@"%@  →  %@", item.installedVersion ?: @"?", item.availableVersion ?: @""];
+  } else vt = item.installedVersion ?: @"";
+  NSTextField *ver = [self label:vt size:10 bold:NO color:[NSColor secondaryLabelColor]];
+  ver.frame = NSMakeRect(50, 8, 200, 15); ver.lineBreakMode = NSLineBreakByTruncatingTail; [row addSubview:ver];
+  NSTextField *grp = [self label:item.groupsText ?: @"" size:8.5 bold:NO color:[NSColor tertiaryLabelColor]];
+  grp.frame = NSMakeRect(240, 26, 82, 14); grp.lineBreakMode = NSLineBreakByTruncatingTail; [row addSubview:grp];
+  BOOL canUpdate = item.hasUpdate && item.autoInstallable;
+  ColorHoverButton *btn = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(w - 142, 12, 66, 28)];
+  btn.title = item.installing ? @"更新中…" : (canUpdate ? @"更新" : @"打开");
+  btn.hoverColor = canUpdate ? [NSColor systemGreenColor] : [NSColor systemBlueColor];
+  btn.target = self; btn.action = @selector(panelUpdateAction:);
+  objc_setAssociatedObject(btn, "DLPanelActionItem", item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [btn applyColor:(canUpdate ? [NSColor systemGreenColor] : DLButtonBackground()) textColor:(canUpdate ? [NSColor whiteColor] : [NSColor labelColor])];
+  if (item.installing) btn.enabled = NO;
+  [row addSubview:btn];
+  ColorHoverButton *skip = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(w - 70, 12, 56, 28)];
+  skip.title = item.skipped ? @"恢复" : @"忽略";
+  skip.hoverColor = [NSColor systemOrangeColor];
+  skip.target = self; skip.action = @selector(panelSkipAction:);
+  objc_setAssociatedObject(skip, "DLPanelSkipItem", item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [skip applyColor:DLButtonBackground() textColor:[NSColor secondaryLabelColor]];
+  [row addSubview:skip];
+  return row;
+}
+
+- (void)panelUpdateAction:(ColorHoverButton *)sender {
+  DLUpdateItem *item = objc_getAssociatedObject(sender, "DLPanelActionItem");
+  if (!item || item.installing) return;
+  if (item.hasUpdate && item.autoInstallable) {
+    [self refreshAppUpdatePanel];
+    __weak typeof(self) weakSelf = self;
+    [[DLUpdateEngine sharedEngine] installItem:item completion:^(BOOL ok, NSString *message) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        item.installing = NO;
+        [weakSelf refreshAppUpdatePanel];
+        if (weakSelf.section == 5) [weakSelf rebuildAppUpdateRows];
+        [weakSelf refreshAppUpdateUI];
+        if (message.length) [weakSelf showToast:message];
+      });
+    }];
+  } else if (item.path.length) {
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:item.path]];
+  }
+}
+
+- (void)panelSkipAction:(ColorHoverButton *)sender {
+  DLUpdateItem *item = objc_getAssociatedObject(sender, "DLPanelSkipItem");
+  if (!item) return;
+  [[DLUpdateEngine sharedEngine] setSkipped:!item.skipped forItem:item];
+  [self refreshAppUpdatePanel];
+  if (self.section == 5) [self rebuildAppUpdateRows];
+  [self refreshAppUpdateUI];
+}
+
 - (void)buildSettingsView {
   NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0,0,750,660)];
   NSTextField *h = [self label:@"设置" size:24 bold:YES color:nil];
@@ -20558,7 +21271,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   [self applyThemeFromDefaults];
   // 主题切换后销毁旧页面，强制用新外观重建，避免旧控件保留浅色/深色文字
   self.liveView = nil; self.groupsView = nil; self.aiView = nil;
-  self.diskView = nil; self.uninstallView = nil; self.settingsView = nil;
+  self.diskView = nil; self.uninstallView = nil; self.settingsView = nil; self.updateView = nil;
   [self.builtSections removeAllObjects];
   if (self.popover) {
     [self.popover performClose:nil];
@@ -21521,7 +22234,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
     self.radialMenu.onCenter = ^(BOOL doubleClick) {
       [weakSelf.popover performClose:nil];
       if (doubleClick) { [weakSelf showWindow:nil]; [weakSelf showSection:0]; }
-      else [weakSelf showDetachedPage:weakSelf.quickOverview title:@"概览"];
+      else [weakSelf showAppUpdatePanel];
     };
     [root addSubview:self.radialMenu positioned:NSWindowAbove relativeTo:nil];
     ColorHoverButton *prev = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(96,4,32,24)];

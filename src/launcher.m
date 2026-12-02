@@ -208,6 +208,7 @@ static NSString *SignatureForEvent(NSEvent *e);
 @property BOOL selected;
 @property (strong) NSColor *selColor;
 @property BOOL hugHighlight;
+@property BOOL showsUpdateBadge;
 @end
 
 @implementation AppIconView
@@ -215,6 +216,7 @@ static NSString *SignatureForEvent(NSEvent *e);
 - (void)setImage:(NSImage *)image { _image = image; [self setNeedsDisplay:YES]; }
 - (void)setCornerRatio:(CGFloat)cornerRatio { _cornerRatio = cornerRatio; [self setNeedsDisplay:YES]; }
 - (void)setSelected:(BOOL)selected { _selected = selected; [self setNeedsDisplay:YES]; }
+- (void)setShowsUpdateBadge:(BOOL)showsUpdateBadge { _showsUpdateBadge = showsUpdateBadge; [self setNeedsDisplay:YES]; }
 - (void)drawRect:(NSRect)dirtyRect {
   NSRect iconRect = NSInsetRect(self.bounds, 0.6, 0.6);
   CGFloat r = self.cornerRatio * MIN(iconRect.size.width, iconRect.size.height);
@@ -231,6 +233,19 @@ static NSString *SignatureForEvent(NSEvent *e);
   NSRect drawRect = NSInsetRect(iconRect, inset, inset);
   [self.image drawInRect:drawRect fromRect:NSZeroRect
                operation:NSCompositingOperationSourceOver fraction:1.0];
+  if (self.showsUpdateBadge) {
+    CGFloat d = MIN(18.0, MAX(10.0, iconRect.size.width * 0.26));
+    NSRect br = NSMakeRect(NSMaxX(iconRect) - d * 0.72, NSMaxY(iconRect) - d * 0.72, d, d);
+    [[NSColor whiteColor] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(br, -1.6, -1.6)] fill];
+    [[NSColor colorWithCalibratedRed:1.0 green:0.24 blue:0.2 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:br] fill];
+    NSString *glyph = @"↓";
+    NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:d * 0.62 weight:NSFontWeightBold],
+                            NSForegroundColorAttributeName: [NSColor whiteColor]};
+    NSSize gs = [glyph sizeWithAttributes:attrs];
+    [glyph drawAtPoint:NSMakePoint(NSMidX(br) - gs.width / 2.0, NSMidY(br) - gs.height / 2.0 + 0.5) withAttributes:attrs];
+  }
 }
 @end
 
@@ -1367,6 +1382,48 @@ static NSString *ResolveAppPath(NSString *target) {
   return nil;
 }
 
+static NSSet *gUpdateAppPaths = nil;
+static NSTimeInterval gUpdateFileStamp = -1;
+
+static NSString *DLUpdatesFilePath(void) {
+  return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/DockLaunchers"] stringByAppendingPathComponent:@"app_updates.json"];
+}
+
+static void DLReloadUpdateState(BOOL force) {
+  NSString *path = DLUpdatesFilePath();
+  NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
+  NSTimeInterval stamp = attrs ? [attrs[NSFileModificationDate] timeIntervalSince1970] : 0;
+  if (!force && stamp == gUpdateFileStamp) return;
+  gUpdateFileStamp = stamp;
+  NSMutableSet *paths = [NSMutableSet set];
+  NSData *data = [NSData dataWithContentsOfFile:path];
+  if (data.length) {
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if ([root isKindOfClass:[NSDictionary class]]) {
+      id arr = root[@"updates"];
+      if ([arr isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *u in arr) {
+          if (![u isKindOfClass:[NSDictionary class]]) continue;
+          NSString *p = u[@"path"];
+          if (p.length) [paths addObject:p];
+        }
+      }
+    }
+  }
+  gUpdateAppPaths = paths;
+}
+
+static NSInteger DLUpdateCount(void) {
+  DLReloadUpdateState(NO);
+  return (NSInteger)gUpdateAppPaths.count;
+}
+
+static BOOL DLAppHasUpdate(NSString *path) {
+  if (!path.length) return NO;
+  DLReloadUpdateState(NO);
+  return [gUpdateAppPaths containsObject:path];
+}
+
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 @property (weak) NSWindow *mainWindow;
 @property (weak) Controller *controller;
@@ -1503,6 +1560,7 @@ static NSString *ResolveAppPath(NSString *target) {
 
 - (void)buildWindow {
   [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(externalGroupsChanged:) name:@"DockLaunchersGroupsChanged" object:nil];
+  [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(externalUpdatesChanged:) name:@"DockLaunchersUpdatesChanged" object:nil];
   NSRect frame = NSMakeRect(0, 0, 480, 600);
   GroupDropWindow *dropWindow = [[GroupDropWindow alloc] initWithContentRect:frame
                                             styleMask:(NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView)
@@ -2033,6 +2091,13 @@ static NSString *ResolveAppPath(NSString *target) {
   dispatch_async(dispatch_get_main_queue(), ^{ [self reload]; });
 }
 
+- (void)externalUpdatesChanged:(NSNotification *)note {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    DLReloadUpdateState(YES);
+    [self reload];
+  });
+}
+
 - (void)reload {
   [self pruneStaleListEntries];
   NSArray *allItems = [self loadItems];
@@ -2068,6 +2133,7 @@ static NSString *ResolveAppPath(NSString *target) {
     NSString *target = it[@"target"];
     NSString *path = ResolveAppPath(target);
     row.targetPath = path ?: @"";
+    BOOL hasUpdate = DLAppHasUpdate(path);
     NSImage *icon = nil;
     if (path) icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
     NSDictionary *cfg = (icons && target) ? gAppIconSettings[target] : nil;
@@ -2080,6 +2146,7 @@ static NSString *ResolveAppPath(NSString *target) {
       AppIconView *iv = [[AppIconView alloc] initWithFrame:iconFrame];
       iv.cornerRatio = customCorner;
       iv.hugHighlight = YES;
+      iv.showsUpdateBadge = hasUpdate;
       iv.selected = row.selected;
       iv.selColor = row.selColor;
       row.iconMode = YES;
@@ -2105,6 +2172,7 @@ static NSString *ResolveAppPath(NSString *target) {
     lab.frame = NSMakeRect(textX, (rowH-24)/2.0, MAX(40, cell.size.width - textX - 8), 24);
     AppIconView *iv = [[AppIconView alloc] initWithFrame:NSMakeRect(iconX, (rowH-iconSize)/2, iconSize, iconSize)];
     iv.cornerRatio = customCorner;
+    iv.showsUpdateBadge = hasUpdate;
     [row addSubview:iv];
     [row addSubview:lab];
     row.iconView = iv;
@@ -2115,6 +2183,8 @@ static NSString *ResolveAppPath(NSString *target) {
   }
   [self.listContainer setNeedsDisplay:YES];
   self.scroll.documentView = self.listContainer;
+  NSInteger updateCount = DLUpdateCount();
+  NSApp.dockTile.badgeLabel = updateCount > 0 ? [NSString stringWithFormat:@"%ld", (long)updateCount] : nil;
   [self loadIconsFrom:0];
 }
 
