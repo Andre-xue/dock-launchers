@@ -1570,6 +1570,7 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property (strong) NSTextField *updatePanelSummary;
 @property (copy) NSString *updatePanelGroup;
 @property (strong) NSView *updatePanelGroupBar;
+@property (nonatomic, assign) BOOL updatePanelRestoresConsole;
 @property (strong) NSMutableSet *builtSections;
 @property (strong) QuickPanelController *quickPanel;
 @property NSInteger alertCPUCount, alertMemCount;
@@ -20821,7 +20822,21 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   else self.updateSummaryLabel.stringValue = n > 0 ? [NSString stringWithFormat:@"%@ · %ld 个可更新", when, (long)n] : [NSString stringWithFormat:@"%@ · 暂无更新", when];
 }
 
+- (void)updatePanelWillClose:(NSNotification *)note {
+  if (note.object != self.updatePanelWindow) return;
+  if (self.updatePanelRestoresConsole) {
+    self.updatePanelRestoresConsole = NO;
+    [self showWindow:nil];
+  }
+}
+
 - (void)showAppUpdatePanel {
+  if (self.window.isVisible) {
+    self.updatePanelRestoresConsole = YES;
+    [self.window orderOut:nil];
+  } else {
+    self.updatePanelRestoresConsole = NO;
+  }
   gSuppressConsoleReopenForGroup = YES;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     gSuppressConsoleReopenForGroup = NO;
@@ -20850,6 +20865,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   w.releasedWhenClosed = NO;
   w.level = NSFloatingWindowLevel;
   w.hidesOnDeactivate = NO;
+  [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updatePanelWillClose:) name:NSWindowWillCloseNotification object:w];
   NSView *cv = w.contentView;
   NSTextField *h = [self label:@"应用更新" size:20 bold:YES color:nil];
   h.frame = NSMakeRect(20, 470, 200, 26); [cv addSubview:h];
