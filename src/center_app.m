@@ -455,6 +455,8 @@ static NSString *DockEntryPath(NSString *u) {
   return [p stringByStandardizingPath];
 }
 static BOOL gSuppressConsoleReopenForGroup = NO;
+static BOOL gPopoverSuppressReopen = NO;
+static BOOL gUpdatePanelSuppressReopen = NO;
 
 static BOOL IsOurDockEntry(NSDictionary *item) {
   NSString *bid = nil; NSString *label = nil; NSString *url = nil;
@@ -4869,7 +4871,7 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
-  if (gSuppressConsoleReopenForGroup) return YES;
+  if (gSuppressConsoleReopenForGroup || gPopoverSuppressReopen || gUpdatePanelSuppressReopen) return YES;
   if (flag) return YES;
   [self showWindow:nil];
   return YES;
@@ -20824,6 +20826,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 
 - (void)updatePanelWillClose:(NSNotification *)note {
   if (note.object != self.updatePanelWindow) return;
+  gUpdatePanelSuppressReopen = NO;
   if (self.updatePanelRestoresConsole) {
     self.updatePanelRestoresConsole = NO;
     [self showWindow:nil];
@@ -20831,6 +20834,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 }
 
 - (void)showAppUpdatePanel {
+  gUpdatePanelSuppressReopen = YES;
   if (self.window.isVisible) {
     self.updatePanelRestoresConsole = YES;
     [self.window orderOut:nil];
@@ -22750,6 +22754,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
+  gPopoverSuppressReopen = NO;
   [self.quickProcessTimer invalidate];
   self.quickProcessTimer = nil;
   [self stopQuickSceneSync];
@@ -22924,6 +22929,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   if (self.quickTabs.selectedSegment == 1) [self rebuildQuickSceneTab];
   else if (self.quickTabs.selectedSegment == 4) [self refreshQuickProcess:nil];
   gSuppressConsoleReopenForGroup = YES;
+  gPopoverSuppressReopen = YES;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     gSuppressConsoleReopenForGroup = NO;
   });
