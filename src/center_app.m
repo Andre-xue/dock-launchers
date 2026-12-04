@@ -20390,11 +20390,13 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
     });
   };
   engine.onLog = ^(NSString *line) { NSLog(@"[AppUpdate] %@", line); };
+  [engine reloadItems];
+  [engine loadCachedUpdates];
   self.appUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:300.0 repeats:YES block:^(NSTimer *t) {
     [weakSelf appUpdateTick];
   }];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    [weakSelf appUpdateTick];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (DLDefaultBool(@"centerAppUpdateAutoCheck", YES)) [weakSelf runAppUpdateCheck];
   });
 }
 
@@ -20820,6 +20822,10 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 }
 
 - (void)showAppUpdatePanel {
+  gSuppressConsoleReopenForGroup = YES;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    gSuppressConsoleReopenForGroup = NO;
+  });
   if (!self.updatePanelWindow) [self buildAppUpdatePanel];
   if ([[DLUpdateEngine sharedEngine] updateCount] > 0) self.updatePanelGroup = @"__updates__";
   [self refreshAppUpdatePanel];
@@ -20892,7 +20898,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   NSInteger totalUpdates = 0;
   for (DLUpdateItem *it in items) if (it.hasUpdate && !it.skipped) totalUpdates++;
   BOOL sentinel = [self.updatePanelGroup isEqualToString:@"__updates__"];
-  if (!self.updatePanelGroup.length || (sentinel && totalUpdates == 0) || (!sentinel && ![groups containsObject:self.updatePanelGroup])) {
+  if (!self.updatePanelGroup.length || (sentinel && groups.count == 0) || (!sentinel && ![groups containsObject:self.updatePanelGroup])) {
     NSString *pick = totalUpdates > 0 ? @"__updates__" : nil;
     if (!pick) {
       for (NSString *g in groups) {
@@ -20906,8 +20912,8 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   }
   CGFloat x = 0;
   NSFont *f = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-  if (totalUpdates > 0) {
-    NSString *title = [NSString stringWithFormat:@"可更新 %ld", (long)totalUpdates];
+  {
+    NSString *title = totalUpdates > 0 ? [NSString stringWithFormat:@"可更新 %ld", (long)totalUpdates] : @"可更新";
     CGFloat w = MAX(52, [title sizeWithAttributes:@{NSFontAttributeName: f}].width + 22);
     ColorHoverButton *ub = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(x, 1, w, 26)];
     ub.title = title;
@@ -22901,6 +22907,10 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   if (self.popoverDockToggleBtn) self.popoverDockToggleBtn.title = [self dockLauncherExpandedOn] ? @"收起分组" : @"展开分组";
   if (self.quickTabs.selectedSegment == 1) [self rebuildQuickSceneTab];
   else if (self.quickTabs.selectedSegment == 4) [self refreshQuickProcess:nil];
+  gSuppressConsoleReopenForGroup = YES;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    gSuppressConsoleReopenForGroup = NO;
+  });
   [self.popover showRelativeToRect:self.statusItem.button.bounds ofView:self.statusItem.button preferredEdge:NSRectEdgeMinY];
 }
 

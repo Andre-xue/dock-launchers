@@ -390,6 +390,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
 @property (nonatomic, assign) BOOL checkingFlag;
 @property (nonatomic, assign) BOOL installingAllFlag;
 @property (nonatomic, assign) BOOL notifyScheduled;
+@property (nonatomic, strong) NSMutableSet<NSString *> *scannedPaths;
 @end
 
 @implementation DLUpdateEngine
@@ -564,6 +565,31 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
     }
 }
 
+- (void)loadCachedUpdates {
+    NSData *data = [NSData dataWithContentsOfFile:DLSharedUpdatesPath()];
+    if (!data.length) return;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    NSArray *ups = [obj isKindOfClass:[NSDictionary class]] ? obj[@"updates"] : nil;
+    if (![ups isKindOfClass:[NSArray class]]) return;
+    for (NSDictionary *u in ups) {
+        if (![u isKindOfClass:[NSDictionary class]]) continue;
+        NSString *path = u[@"path"];
+        if (!path.length) continue;
+        for (DLUpdateItem *it in self.mutableItems) {
+            if (![it.path isEqualToString:path]) continue;
+            NSString *src = u[@"source"] ?: @"";
+            it.hasUpdate = YES;
+            it.availableVersion = u[@"version"] ?: @"";
+            if ([src isEqualToString:@"Sparkle"]) it.source = DLUpdateSourceSparkle;
+            else if ([src isEqualToString:@"Homebrew"]) it.source = DLUpdateSourceHomebrew;
+            else if ([src isEqualToString:@"App Store"]) it.source = DLUpdateSourceAppStore;
+            it.detail = src.length ? src : @"有可用更新";
+            it.autoInstallable = (it.source != DLUpdateSourceUnknown);
+            break;
+        }
+    }
+}
+
 #pragma mark - check
 
 - (void)checkForUpdatesWithCompletion:(void (^)(void))completion {
@@ -574,14 +600,17 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
     self.checkingFlag = YES;
     [self logLine:@"开始检查 Dock 分组应用更新"];
     [self reloadItems];
+    [self loadCachedUpdates];
+    self.scannedPaths = [NSMutableSet set];
     for (DLUpdateItem *item in self.mutableItems) {
         item.checking = YES;
-        item.hasUpdate = NO;
-        item.availableVersion = @"";
-        item.availableBuild = @"";
-        item.downloadURL = @"";
-        item.source = DLUpdateSourceUnknown;
-        item.detail = @"检查中…";
+        if (!item.hasUpdate) {
+            item.availableVersion = @"";
+            item.availableBuild = @"";
+            item.downloadURL = @"";
+            item.source = DLUpdateSourceUnknown;
+            item.detail = @"检查中…";
+        }
         item.progress = 0;
     }
     [self notify];
@@ -707,6 +736,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
 
 - (void)applySparkleEntry:(NSDictionary *)entry error:(NSString *)err toItem:(DLUpdateItem *)item {
     item.checking = NO;
+    if (item.path) [self.scannedPaths addObject:item.path];
     if (!entry) {
         item.detail = err.length ? [@"检查失败：" stringByAppendingString:err] : @"检查失败";
         return;
@@ -765,6 +795,13 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
     for (DLUpdateItem *item in self.mutableItems) {
         item.checking = NO;
         item.running = [NSRunningApplication runningApplicationsWithBundleIdentifier:item.bundleID].count > 0;
+        if (![self.scannedPaths containsObject:item.path]) {
+            item.hasUpdate = NO;
+            item.availableVersion = @"";
+            item.availableBuild = @"";
+            item.downloadURL = @"";
+            item.source = DLUpdateSourceUnknown;
+        }
         if (item.source == DLUpdateSourceUnknown) item.detail = @"无自动更新源";
     }
     self.checkingFlag = NO;
@@ -856,6 +893,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
         NSString *base = [[item.path.lastPathComponent stringByDeletingPathExtension] lowercaseString];
         NSDictionary *r = map[base];
         if (!r) continue;
+        if (item.path) [self.scannedPaths addObject:item.path];
         item.source = DLUpdateSourceHomebrew;
         item.caskName = r[@"token"];
         item.availableVersion = r[@"new"];
@@ -904,6 +942,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
             if (display.length) r = map[display];
         }
         if (!r) continue;
+        if (item.path) [self.scannedPaths addObject:item.path];
         item.source = DLUpdateSourceAppStore;
         item.storeID = [r[@"id"] integerValue];
         item.availableVersion = r[@"new"];

@@ -47,6 +47,7 @@ typedef NS_ENUM(NSInteger, DLUpdateSource) {
 
 - (NSArray<DLUpdateItem *> *)snapshotItems;
 - (void)reloadItems;
+- (void)loadCachedUpdates;
 - (void)checkForUpdatesWithCompletion:(void (^)(void))completion;
 - (void)installItem:(DLUpdateItem *)item completion:(void (^)(BOOL ok, NSString *message))completion;
 - (void)installAllAvailableWithCompletion:(void (^)(NSInteger ok, NSInteger failed))completion;
