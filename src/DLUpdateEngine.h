@@ -27,6 +27,7 @@ typedef NS_ENUM(NSInteger, DLUpdateSource) {
 @property (nonatomic, assign) BOOL skipped;
 @property (nonatomic, assign) BOOL checking;
 @property (nonatomic, assign) BOOL installing;
+@property (nonatomic, assign) double progress;
 @property (nonatomic, assign) BOOL running;
 @property (nonatomic, strong) NSImage *icon;
 
@@ -41,6 +42,7 @@ typedef NS_ENUM(NSInteger, DLUpdateSource) {
 @property (nonatomic, readonly) BOOL busy;
 @property (nonatomic, copy) void (^onChange)(void);
 @property (nonatomic, copy) void (^onLog)(NSString *line);
+@property (nonatomic, copy) void (^onItemProgress)(DLUpdateItem *item);
 @property (nonatomic, copy) NSString *brewPath;
 
 - (NSArray<DLUpdateItem *> *)snapshotItems;

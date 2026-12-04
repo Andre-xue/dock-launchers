@@ -582,17 +582,36 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
         item.downloadURL = @"";
         item.source = DLUpdateSourceUnknown;
         item.detail = @"检查中…";
+        item.progress = 0;
     }
     [self notify];
+    __weak typeof(self) weakSelf = self;
+    dispatch_group_t group = dispatch_group_create();
+
+    dispatch_group_enter(group);
     dispatch_async(self.workQueue, ^{
-        NSDictionary *brewMap = [self brewUpdatesMap];
-        NSDictionary *masMap = [self masUpdatesMap];
+        NSDictionary *brewMap = [weakSelf brewUpdatesMap];
+        NSDictionary *masMap = [weakSelf masUpdatesMap];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self applyBrewMap:brewMap];
-            [self applyMasMap:masMap];
-            [self notify];
-            [self startSparkleChecksWithCompletion:completion];
+            typeof(self) s = weakSelf;
+            if (!s) return;
+            [s applyBrewMap:brewMap];
+            [s applyMasMap:masMap];
+            [s notify];
+            dispatch_group_leave(group);
         });
+    });
+
+    dispatch_group_enter(group);
+    [self startSparkleChecksWithCompletion:^{
+        dispatch_group_leave(group);
+    }];
+
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        typeof(self) s = weakSelf;
+        if (!s || !s.checkingFlag) return;
+        [s finalizeCheck];
+        if (completion) completion();
     });
 }
 
@@ -603,20 +622,26 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
         if (item.feedURL.length) [feeds addObject:item];
     }
     if (!feeds.count) {
-        [self finalizeCheck];
         if (completion) completion();
         return;
     }
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    cfg.timeoutIntervalForRequest = 25;
-    cfg.timeoutIntervalForResource = 60;
-    cfg.HTTPMaximumConnectionsPerHost = 2;
+    cfg.timeoutIntervalForRequest = 8;
+    cfg.timeoutIntervalForResource = 15;
+    cfg.HTTPMaximumConnectionsPerHost = 4;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
     dispatch_group_t group = dispatch_group_create();
+    __block BOOL finished = NO;
+    void (^finish)(void) = ^{
+        if (finished) return;
+        finished = YES;
+        [session invalidateAndCancel];
+        if (completion) completion();
+    };
     for (DLUpdateItem *item in feeds) {
         dispatch_group_enter(group);
         NSURL *url = [NSURL URLWithString:item.feedURL];
-        NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:25];
+        NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8];
         NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
             NSDictionary *entry = nil;
             NSString *err = nil;
@@ -626,6 +651,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
                 err = error.localizedDescription.length ? error.localizedDescription : @"没有响应";
             }
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (finished) { dispatch_group_leave(group); return; }
                 [self applySparkleEntry:entry error:err toItem:item];
                 dispatch_group_leave(group);
             });
@@ -633,9 +659,17 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
         [task resume];
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        [session finishTasksAndInvalidate];
-        [self finalizeCheck];
-        if (completion) completion();
+        finish();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        finish();
+    });
+}
+
+- (void)reportProgress:(double)p forItem:(DLUpdateItem *)item {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        item.progress = p;
+        if (self.onItemProgress) self.onItemProgress(item);
     });
 }
 
@@ -895,8 +929,10 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
 
 - (void)performInstall:(DLUpdateItem *)item completion:(void (^)(BOOL, NSString *))completion {
     item.installing = YES;
+    item.progress = item.source == DLUpdateSourceHomebrew || item.source == DLUpdateSourceAppStore ? -1 : 0;
     item.detail = @"准备更新…";
     [self notify];
+    if (self.onItemProgress) self.onItemProgress(item);
     [self logLine:[NSString stringWithFormat:@"开始更新 %@（%@ → %@）", item.name, item.installedVersion, item.availableVersion]];
     dispatch_async(self.workQueue, ^{
         NSString *message = nil;
@@ -917,10 +953,12 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
                 item.installedVersion = item.availableVersion.length ? item.availableVersion : item.installedVersion;
                 item.installedBuild = item.availableBuild.length ? item.availableBuild : item.installedBuild;
                 item.detail = @"已更新";
+                item.progress = 1;
                 [self logLine:[NSString stringWithFormat:@"%@ 更新完成", item.name]];
                 [self writeSharedState];
                 [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"DockLaunchersAppUpdated" object:nil userInfo:@{@"path": item.path ?: @""}];
             } else {
+                item.progress = 0;
                 item.detail = message.length ? message : @"更新失败";
                 [self logLine:[NSString stringWithFormat:@"%@ 更新失败：%@", item.name, item.detail]];
             }
@@ -1026,12 +1064,16 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
     [[NSFileManager defaultManager] createDirectoryAtPath:work withIntermediateDirectories:YES attributes:nil error:NULL];
     @try {
         [self updateItem:item detail:@"正在下载安装包…"];
+        [self reportProgress:0 forItem:item];
         NSString *err = nil;
-        NSURL *archive = [self downloadArchive:item.downloadURL into:work error:&err];
+        NSURL *archive = [self downloadArchive:item.downloadURL into:work progress:^(double f) {
+            [self reportProgress:f * 0.75 forItem:item];
+        } error:&err];
         if (!archive) {
             if (msg) *msg = err.length ? err : @"下载失败";
             return NO;
         }
+        [self reportProgress:0.8 forItem:item];
         [self updateItem:item detail:@"正在解压…"];
         NSString *extractDir = [work stringByAppendingPathComponent:@"extract"];
         NSString *app = DLExtractApp(archive.path, extractDir, &err);
@@ -1039,12 +1081,14 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
             if (msg) *msg = err.length ? err : @"无法从安装包中找到 App";
             return NO;
         }
+        [self reportProgress:0.9 forItem:item];
         [self updateItem:item detail:@"正在校验…"];
         if (!DLValidateApp(app, item, msg)) return NO;
 
         BOOL wasRunning = NO;
         [self terminateApp:item.bundleID wasRunning:&wasRunning];
         usleep(500000);
+        [self reportProgress:0.96 forItem:item];
         [self updateItem:item detail:@"正在安装…"];
         if (!DLReplaceApp(app, item.path, item, msg)) return NO;
         if (wasRunning) {
@@ -1057,7 +1101,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
     }
 }
 
-- (NSURL *)downloadArchive:(NSString *)urlString into:(NSString *)dir error:(NSString **)err {
+- (NSURL *)downloadArchive:(NSString *)urlString into:(NSString *)dir progress:(void (^)(double))progress error:(NSString **)err {
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) {
         if (err) *err = @"下载地址无效";
@@ -1066,6 +1110,7 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSURL *result = nil;
     __block NSString *fail = nil;
+    __block volatile BOOL finished = NO;
     NSURLSessionDownloadTask *task = [[NSURLSession sharedSession] downloadTaskWithURL:url completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *error) {
         if (loc && !error) {
             NSString *name = resp.suggestedFilename.length ? resp.suggestedFilename : url.lastPathComponent;
@@ -1087,7 +1132,16 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
         dispatch_semaphore_signal(sem);
     }];
     [task resume];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        while (!finished) {
+            usleep(120000);
+            if (finished) break;
+            double f = task.progress.fractionCompleted;
+            if (progress && f > 0.0 && f < 1.0) progress(f);
+        }
+    });
     long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1800 * NSEC_PER_SEC)));
+    finished = YES;
     if (waited != 0) {
         [task cancel];
         if (err) *err = @"下载超时";
