@@ -4750,6 +4750,10 @@ static OSStatus TranslationHotKeyHandler(EventHandlerCallRef nextHandler, EventR
 }
 
 - (void)showWindow:(id)sender {
+  if (gUpdatePanelSuppressReopen || gPopoverSuppressReopen) {
+    NSLog(@"[DL] showWindow suppressed (panel/popover active)");
+    return;
+  }
   [self restoreDockIcon];
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
@@ -20851,6 +20855,13 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   BOOL consoleWasKey = self.window.isKeyWindow;
   self.updatePanelWindow.level = NSFloatingWindowLevel;
   [self.updatePanelWindow orderFrontRegardless];
+  __weak typeof(self) weakPanelSelf = self;
+  for (NSNumber *n in @[@0.15, @0.5, @1.0, @1.8, @3.0]) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(n.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      typeof(self) s2 = weakPanelSelf;
+      if (s2 && s2.updatePanelWindow.isVisible) [s2.window orderOut:nil];
+    });
+  }
   if (!consoleWasKey) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       [self.window orderBack:nil];
@@ -22392,8 +22403,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
     };
     self.radialMenu.onCenter = ^(BOOL doubleClick) {
       [weakSelf.popover performClose:nil];
-      if (doubleClick) { [weakSelf showWindow:nil]; [weakSelf showSection:0]; }
-      else [weakSelf showAppUpdatePanel];
+      [weakSelf showAppUpdatePanel];
     };
     [root addSubview:self.radialMenu positioned:NSWindowAbove relativeTo:nil];
     ColorHoverButton *prev = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(96,4,32,24)];
