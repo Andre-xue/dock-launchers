@@ -20458,19 +20458,10 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   __weak typeof(self) weakSelf = self;
   if (opens.count > 0) {
     NSAlert *a = [[NSAlert alloc] init];
-    a.messageText = @"部分应用需要打开后更新";
-    a.informativeText = [NSString stringWithFormat:@"%lu 个应用没有可自动安装的更新包，需要在应用内完成更新。\n\n要现在全部打开吗？", (unsigned long)opens.count];
-    [a addButtonWithTitle:@"全部打开"];
-    [a addButtonWithTitle:@"取消"];
-    if ([a runModal] == NSAlertFirstButtonReturn) {
-      for (DLUpdateItem *it in opens) {
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:it.path]];
-        it.detail = @"已打开，请在应用内更新";
-      }
-      [engine logLine:[NSString stringWithFormat:@"已打开 %lu 个应用进行应用内更新", (unsigned long)opens.count]];
-      [self rebuildAppUpdateRows];
-      [self refreshAppUpdatePanel];
-    }
+    a.messageText = @"这些应用需要在应用内更新";
+    a.informativeText = [NSString stringWithFormat:@"%lu 个应用没有可自动安装的更新包，批量打开会占用大量内存。\n\n请逐个点行内的「打开」，由应用自身完成更新。", (unsigned long)opens.count];
+    [a addButtonWithTitle:@"知道了"];
+    [a runModal];
   }
   if (autos.count > 0) {
     [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
