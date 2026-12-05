@@ -1579,6 +1579,7 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property NSTimeInterval updateQueueItemOpenedAt;
 @property (nonatomic, assign) BOOL updateQueueItemLaunched;
 @property (strong) ColorHoverButton *updatePanelAllButton;
+@property (strong) ColorHoverButton *updatePanelCheckButton;
 @property (nonatomic, assign) BOOL updatePanelHiddenByQueue;
 @property (strong) NSMutableSet *builtSections;
 @property (strong) QuickPanelController *quickPanel;
@@ -20448,6 +20449,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 }
 
 - (void)appUpdateCheckNow:(id)sender {
+  if (self.updateQueueTimer) { [self skipCurrentInAppUpdate]; return; }
   [self runAppUpdateCheck];
   [self showToast:@"正在检查 App 更新…"];
 }
@@ -20473,6 +20475,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   self.updateQueueItems = sorted;
   self.updateQueueIndex = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"停止更新";
+  if (self.updatePanelCheckButton) self.updatePanelCheckButton.title = @"跳过当前";
   if (self.updatePanelWindow.isVisible) { self.updatePanelHiddenByQueue = YES; [self.updatePanelWindow orderOut:nil]; }
   self.updateQueueTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 target:self selector:@selector(updateQueueTick:) userInfo:nil repeats:YES];
   [self openCurrentUpdateQueueItem];
@@ -20518,10 +20521,45 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   }
 }
 
+- (NSImage *)statusIconWithBadgeText:(NSString *)text {
+  NSImage *base = self.statusBaseImage ?: [self characterImage:20];
+  NSSize size = base.size.width > 0 ? base.size : NSMakeSize(20, 20);
+  NSImage *img = [[NSImage alloc] initWithSize:size];
+  [img lockFocus];
+  [base drawInRect:NSMakeRect(0, 0, size.width, size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+  CGFloat d = 10.0;
+  NSRect r = NSMakeRect(size.width - d, 0, d, d);
+  [[NSColor systemBlueColor] setFill];
+  [[NSBezierPath bezierPathWithOvalInRect:r] fill];
+  NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:6.5 weight:NSFontWeightBold], NSForegroundColorAttributeName: [NSColor whiteColor]};
+  NSSize ts = [text sizeWithAttributes:attrs];
+  [text drawAtPoint:NSMakePoint(CGRectGetMidX(r) - ts.width / 2.0, CGRectGetMidY(r) - ts.height / 2.0) withAttributes:attrs];
+  [img unlockFocus];
+  return img;
+}
+
+- (void)skipCurrentInAppUpdate {
+  if (!self.updateQueueTimer || self.updateQueueIndex >= (NSInteger)self.updateQueueItems.count) return;
+  DLUpdateItem *it = self.updateQueueItems[self.updateQueueIndex];
+  it.detail = @"已跳过";
+  if (it.bundleID.length) {
+    for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:it.bundleID]) {
+      if (!it.path.length || [a.bundleURL.path isEqualToString:it.path]) [a terminate];
+    }
+  }
+  self.updateQueueIndex++;
+  [self refreshAppUpdateUI];
+  [self refreshAppUpdatePanel];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [self openCurrentUpdateQueueItem];
+  });
+}
+
 - (void)cancelInAppUpdateQueue {
   if (self.updateQueueTimer) { [self.updateQueueTimer invalidate]; self.updateQueueTimer = nil; }
   self.updateQueueItems = nil; self.updateQueueIndex = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"全部更新";
+  if (self.updatePanelCheckButton) self.updatePanelCheckButton.title = @"立即检查";
   if (self.updatePanelHiddenByQueue) { self.updatePanelHiddenByQueue = NO; [self.updatePanelWindow orderFrontRegardless]; }
   [self updateGroupBadges];
   [self refreshAppUpdateUI];
@@ -20532,6 +20570,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   if (self.updateQueueTimer) { [self.updateQueueTimer invalidate]; self.updateQueueTimer = nil; }
   self.updateQueueItems = nil; self.updateQueueIndex = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"全部更新";
+  if (self.updatePanelCheckButton) self.updatePanelCheckButton.title = @"立即检查";
   if (self.updatePanelHiddenByQueue) { self.updatePanelHiddenByQueue = NO; [self.updatePanelWindow orderFrontRegardless]; }
   [self showToast:@"逐个更新完成"];
   [self updateGroupBadges];
@@ -21006,7 +21045,8 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   self.updatePanelSummary = [self label:@"尚未检查" size:9.5 bold:NO color:[NSColor secondaryLabelColor]];
   self.updatePanelSummary.frame = NSMakeRect(20, 450, 320, 16); [cv addSubview:self.updatePanelSummary];
   ColorHoverButton *check = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(20, 410, 92, 28)];
-  check.title = @"立即检查"; check.hoverColor = [NSColor systemBlueColor];
+  self.updatePanelCheckButton = check;
+  check.title = self.updateQueueTimer ? @"跳过当前" : @"立即检查"; check.hoverColor = [NSColor systemBlueColor];
   check.target = self; check.action = @selector(appUpdateCheckNow:);
   [check applyColor:DLButtonBackground() textColor:[NSColor labelColor]]; [cv addSubview:check];
   ColorHoverButton *all = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(408, 410, 92, 28)];
@@ -25620,16 +25660,20 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   for (NSDictionary *d in self.groupBadgeCounts.allValues) totalRunning += [d[@"running"] integerValue];
   if (self.updateQueueTimer) {
     DLUpdateItem *cur = self.updateQueueIndex < (NSInteger)self.updateQueueItems.count ? self.updateQueueItems[self.updateQueueIndex] : nil;
-    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@" %ld/%lu", (long)self.updateQueueIndex + 1, (unsigned long)self.updateQueueItems.count] attributes:@{NSForegroundColorAttributeName: [NSColor systemBlueColor], NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightBold]}];
-    self.statusItem.button.attributedTitle = title;
+    self.statusItem.button.attributedTitle = nil;
+    self.statusItem.button.title = @"";
+    self.statusItem.button.image = [self statusIconWithBadgeText:[NSString stringWithFormat:@"%ld", (long)self.updateQueueIndex + 1]];
     self.statusItem.button.toolTip = [NSString stringWithFormat:@"逐个更新 %ld/%lu：%@（关闭该应用后自动继续）", (long)self.updateQueueIndex + 1, (unsigned long)self.updateQueueItems.count, cur.name ?: @""];
     [NSApp dockTile].badgeLabel = [NSString stringWithFormat:@"%ld", (long)self.updateQueueIndex + 1];
+    return;
   } else if (totalRunning > 0 && enabled) {
+    self.statusItem.button.image = self.statusBaseImage;
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@" %ld", (long)totalRunning] attributes:@{NSForegroundColorAttributeName: [NSColor systemRedColor], NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightBold]}];
     self.statusItem.button.attributedTitle = title;
     self.statusItem.button.toolTip = [NSString stringWithFormat:@"分组内共有 %ld 个应用正在运行", (long)totalRunning];
     [NSApp dockTile].badgeLabel = [NSString stringWithFormat:@"%ld", (long)totalRunning];
   } else {
+    self.statusItem.button.image = self.statusBaseImage;
     self.statusItem.button.attributedTitle = nil;
     self.statusItem.button.title = @"";
     self.statusItem.button.toolTip = @"DockLaunchers";
