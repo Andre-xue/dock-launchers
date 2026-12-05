@@ -20448,15 +20448,43 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 - (void)appUpdateInstallAll:(id)sender {
   DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
   if (engine.busy) return;
-  if ([engine updateCount] <= 0) { [self showToast:@"没有可更新的 App"]; return; }
+  NSMutableArray *autos = [NSMutableArray array];
+  NSMutableArray *opens = [NSMutableArray array];
+  for (DLUpdateItem *it in [engine snapshotItems]) {
+    if (!it.hasUpdate || it.skipped) continue;
+    if (it.autoInstallable) [autos addObject:it]; else [opens addObject:it];
+  }
+  if (autos.count == 0 && opens.count == 0) { [self showToast:@"没有可更新的 App"]; return; }
   __weak typeof(self) weakSelf = self;
-  [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [weakSelf rebuildAppUpdateRows];
-      [weakSelf refreshAppUpdateUI];
-      [weakSelf showToast:[NSString stringWithFormat:@"更新完成：成功 %ld 个，失败 %ld 个", (long)ok, (long)failed]];
-    });
-  }];
+  if (opens.count > 0) {
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = @"部分应用需要打开后更新";
+    a.informativeText = [NSString stringWithFormat:@"%lu 个应用没有可自动安装的更新包，需要在应用内完成更新。\n\n要现在全部打开吗？", (unsigned long)opens.count];
+    [a addButtonWithTitle:@"全部打开"];
+    [a addButtonWithTitle:@"取消"];
+    if ([a runModal] == NSAlertFirstButtonReturn) {
+      for (DLUpdateItem *it in opens) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:it.path]];
+        it.detail = @"已打开，请在应用内更新";
+      }
+      [engine logLine:[NSString stringWithFormat:@"已打开 %lu 个应用进行应用内更新", (unsigned long)opens.count]];
+      [self rebuildAppUpdateRows];
+      [self refreshAppUpdatePanel];
+    }
+  }
+  if (autos.count > 0) {
+    [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf rebuildAppUpdateRows];
+        [weakSelf refreshAppUpdateUI];
+        [weakSelf refreshAppUpdatePanel];
+        [weakSelf showToast:[NSString stringWithFormat:@"更新完成：成功 %ld 个，失败 %ld 个", (long)ok, (long)failed]];
+      });
+    }];
+  } else if (opens.count > 0) {
+    [self refreshAppUpdateUI];
+    [self showToast:[NSString stringWithFormat:@"已打开 %lu 个应用，请在应用内完成更新", (unsigned long)opens.count]];
+  }
 }
 
 - (void)toggleAppUpdateAutoCheck:(NSButton *)sender {

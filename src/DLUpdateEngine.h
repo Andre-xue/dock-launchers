@@ -53,6 +53,7 @@ typedef NS_ENUM(NSInteger, DLUpdateSource) {
 - (void)installAllAvailableWithCompletion:(void (^)(NSInteger ok, NSInteger failed))completion;
 - (void)setSkipped:(BOOL)skipped forItem:(DLUpdateItem *)item;
 - (NSInteger)updateCount;
+- (void)logLine:(NSString *)line;
 - (NSArray<NSString *> *)recentLogLines:(NSInteger)count;
 - (NSString *)logFilePath;
 
