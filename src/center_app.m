@@ -1573,6 +1573,12 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property (copy) NSString *updatePanelGroup;
 @property (strong) NSView *updatePanelGroupBar;
 @property (nonatomic, assign) BOOL updatePanelRestoresConsole;
+@property (strong) NSArray<DLUpdateItem *> *updateQueueItems;
+@property NSInteger updateQueueIndex;
+@property (strong) NSTimer *updateQueueTimer;
+@property NSTimeInterval updateQueueItemOpenedAt;
+@property (nonatomic, assign) BOOL updateQueueItemLaunched;
+@property (strong) ColorHoverButton *updatePanelAllButton;
 @property (strong) NSMutableSet *builtSections;
 @property (strong) QuickPanelController *quickPanel;
 @property NSInteger alertCPUCount, alertMemCount;
@@ -20445,9 +20451,90 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   [self showToast:@"正在检查 App 更新…"];
 }
 
+- (BOOL)appUpdateItemIsRunning:(DLUpdateItem *)it {
+  NSArray<NSRunningApplication *> *apps = it.bundleID.length ? [NSRunningApplication runningApplicationsWithBundleIdentifier:it.bundleID] : nil;
+  for (NSRunningApplication *a in apps) {
+    if (!it.path.length || [a.bundleURL.path isEqualToString:it.path]) return YES;
+  }
+  for (NSRunningApplication *a in [[NSWorkspace sharedWorkspace] runningApplications]) {
+    if (it.path.length && [a.bundleURL.path isEqualToString:it.path]) return YES;
+  }
+  return NO;
+}
+
+- (void)startInAppUpdateQueue:(NSArray<DLUpdateItem *> *)items {
+  [self cancelInAppUpdateQueue];
+  if (!items.count) return;
+  NSMutableArray *sorted = [items mutableCopy];
+  [sorted sortUsingComparator:^NSComparisonResult(DLUpdateItem *a, DLUpdateItem *b) {
+    return [DLPinyinSortKey(a.name) compare:DLPinyinSortKey(b.name)];
+  }];
+  self.updateQueueItems = sorted;
+  self.updateQueueIndex = 0;
+  if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"停止更新";
+  self.updateQueueTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 target:self selector:@selector(updateQueueTick:) userInfo:nil repeats:YES];
+  [self openCurrentUpdateQueueItem];
+}
+
+- (void)openCurrentUpdateQueueItem {
+  if (self.updateQueueIndex >= (NSInteger)self.updateQueueItems.count) { [self finishInAppUpdateQueue]; return; }
+  DLUpdateItem *it = self.updateQueueItems[self.updateQueueIndex];
+  it.detail = @"逐个更新：正在打开…";
+  self.updateQueueItemOpenedAt = [[NSDate date] timeIntervalSince1970];
+  self.updateQueueItemLaunched = NO;
+  [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:it.path]];
+  [self refreshAppUpdateUI];
+  [self refreshAppUpdatePanel];
+}
+
+- (void)updateQueueTick:(NSTimer *)timer {
+  if (self.updateQueueIndex >= (NSInteger)self.updateQueueItems.count) { [self finishInAppUpdateQueue]; return; }
+  DLUpdateItem *it = self.updateQueueItems[self.updateQueueIndex];
+  BOOL running = [self appUpdateItemIsRunning:it];
+  if (!self.updateQueueItemLaunched) {
+    if (running) {
+      self.updateQueueItemLaunched = YES;
+      it.detail = @"已打开，关闭该应用后自动继续";
+      [self refreshAppUpdateUI];
+      [self refreshAppUpdatePanel];
+    } else if ([[NSDate date] timeIntervalSince1970] - self.updateQueueItemOpenedAt > 15) {
+      it.detail = @"未能启动，已跳过";
+      self.updateQueueIndex++;
+      [self openCurrentUpdateQueueItem];
+    }
+    return;
+  }
+  if (!running) {
+    it.detail = @"已关闭，已进入下一个";
+    self.updateQueueIndex++;
+    [self refreshAppUpdateUI];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      [self openCurrentUpdateQueueItem];
+    });
+  }
+}
+
+- (void)cancelInAppUpdateQueue {
+  if (self.updateQueueTimer) { [self.updateQueueTimer invalidate]; self.updateQueueTimer = nil; }
+  self.updateQueueItems = nil; self.updateQueueIndex = 0;
+  if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"全部更新";
+  [self refreshAppUpdateUI];
+  [self refreshAppUpdatePanel];
+}
+
+- (void)finishInAppUpdateQueue {
+  if (self.updateQueueTimer) { [self.updateQueueTimer invalidate]; self.updateQueueTimer = nil; }
+  self.updateQueueItems = nil; self.updateQueueIndex = 0;
+  if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"全部更新";
+  [self showToast:@"逐个更新完成"];
+  [self refreshAppUpdateUI];
+  [self refreshAppUpdatePanel];
+}
+
 - (void)appUpdateInstallAll:(id)sender {
   DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
   if (engine.busy) return;
+  if (self.updateQueueTimer) { [self cancelInAppUpdateQueue]; [self showToast:@"已停止逐个更新"]; return; }
   NSMutableArray *autos = [NSMutableArray array];
   NSMutableArray *opens = [NSMutableArray array];
   for (DLUpdateItem *it in [engine snapshotItems]) {
@@ -20458,24 +20545,29 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   __weak typeof(self) weakSelf = self;
   if (opens.count > 0) {
     NSAlert *a = [[NSAlert alloc] init];
-    a.messageText = @"这些应用需要在应用内更新";
-    a.informativeText = [NSString stringWithFormat:@"%lu 个应用没有可自动安装的更新包，批量打开会占用大量内存。\n\n请逐个点行内的「打开」，由应用自身完成更新。", (unsigned long)opens.count];
-    [a addButtonWithTitle:@"知道了"];
-    [a runModal];
+    a.messageText = @"依次更新应用";
+    a.informativeText = [NSString stringWithFormat:@"将按列表顺序逐个打开 %lu 个应用；\n关闭当前应用后会自动打开下一个，直到最后一个。\n\n同一时间只打开一个应用，不会造成内存暴涨。", (unsigned long)opens.count];
+    [a addButtonWithTitle:@"开始"];
+    [a addButtonWithTitle:@"取消"];
+    if ([a runModal] == NSAlertFirstButtonReturn) {
+      if (autos.count > 0) {
+        [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
+          dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf startInAppUpdateQueue:opens]; });
+        }];
+      } else {
+        [self startInAppUpdateQueue:opens];
+      }
+    }
+    return;
   }
-  if (autos.count > 0) {
-    [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        [weakSelf rebuildAppUpdateRows];
-        [weakSelf refreshAppUpdateUI];
-        [weakSelf refreshAppUpdatePanel];
-        [weakSelf showToast:[NSString stringWithFormat:@"更新完成：成功 %ld 个，失败 %ld 个", (long)ok, (long)failed]];
-      });
-    }];
-  } else if (opens.count > 0) {
-    [self refreshAppUpdateUI];
-    [self showToast:[NSString stringWithFormat:@"已打开 %lu 个应用，请在应用内完成更新", (unsigned long)opens.count]];
-  }
+  [engine installAllAvailableWithCompletion:^(NSInteger ok, NSInteger failed) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf rebuildAppUpdateRows];
+      [weakSelf refreshAppUpdateUI];
+      [weakSelf refreshAppUpdatePanel];
+      [weakSelf showToast:[NSString stringWithFormat:@"更新完成：成功 %ld 个，失败 %ld 个", (long)ok, (long)failed]];
+    });
+  }];
 }
 
 - (void)toggleAppUpdateAutoCheck:(NSButton *)sender {
@@ -20910,6 +21002,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   check.target = self; check.action = @selector(appUpdateCheckNow:);
   [check applyColor:DLButtonBackground() textColor:[NSColor labelColor]]; [cv addSubview:check];
   ColorHoverButton *all = [[ColorHoverButton alloc] initWithFrame:NSMakeRect(408, 410, 92, 28)];
+  self.updatePanelAllButton = all;
   all.title = @"全部更新"; all.hoverColor = [NSColor systemGreenColor];
   all.target = self; all.action = @selector(appUpdateInstallAll:);
   [all applyColor:[NSColor systemGreenColor] textColor:[NSColor whiteColor]]; [cv addSubview:all];
@@ -21032,7 +21125,12 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
     else if (d < 86400) when = [NSString stringWithFormat:@"%ld 小时前检查", (long)(d/3600)];
     else when = [NSString stringWithFormat:@"%ld 天前检查", (long)(d/86400)];
   }
-  self.updatePanelSummary.stringValue = [DLUpdateEngine sharedEngine].busy ? @"正在检查…" : [NSString stringWithFormat:@"%@ · %ld 个可更新", when, (long)n];
+  if (self.updateQueueTimer) {
+    DLUpdateItem *cur = self.updateQueueIndex < (NSInteger)self.updateQueueItems.count ? self.updateQueueItems[self.updateQueueIndex] : nil;
+    self.updatePanelSummary.stringValue = [NSString stringWithFormat:@"逐个更新 %ld/%lu · 关闭「%@」后继续", (long)self.updateQueueIndex + 1, (unsigned long)self.updateQueueItems.count, cur.name ?: @""];
+  } else {
+    self.updatePanelSummary.stringValue = [DLUpdateEngine sharedEngine].busy ? @"正在检查…" : [NSString stringWithFormat:@"%@ · %ld 个可更新", when, (long)n];
+  }
 }
 
 - (void)updatePanelProgressForItem:(DLUpdateItem *)item {
