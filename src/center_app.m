@@ -1578,6 +1578,9 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property (strong) NSTimer *updateQueueTimer;
 @property NSTimeInterval updateQueueItemOpenedAt;
 @property (nonatomic, assign) BOOL updateQueueItemLaunched;
+@property (copy) NSString *updateQueueBaselineVersion;
+@property (nonatomic, assign) BOOL updateQueueSawVersionChange;
+@property NSTimeInterval updateQueueItemQuitAt;
 @property (strong) ColorHoverButton *updatePanelAllButton;
 @property (strong) ColorHoverButton *updatePanelCheckButton;
 @property (nonatomic, assign) BOOL updatePanelHiddenByQueue;
@@ -20440,7 +20443,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
       [weakSelf rebuildAppUpdateRows];
       [weakSelf refreshAppUpdateUI];
       [weakSelf refreshAppUpdatePanel];
-      if (DLDefaultBool(@"centerAppUpdateAutoInstall", NO) && [[DLUpdateEngine sharedEngine] updateCount] > 0) {
+      if (!weakSelf.updateQueueTimer && DLDefaultBool(@"centerAppUpdateAutoInstall", NO) && [[DLUpdateEngine sharedEngine] updateCount] > 0) {
         [weakSelf appUpdateInstallAll:nil];
       }
     });
@@ -20474,6 +20477,9 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   }];
   self.updateQueueItems = sorted;
   self.updateQueueIndex = 0;
+  self.updateQueueBaselineVersion = nil;
+  self.updateQueueSawVersionChange = NO;
+  self.updateQueueItemQuitAt = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"停止更新";
   if (self.updatePanelCheckButton) self.updatePanelCheckButton.title = @"跳过当前";
   if (self.updatePanelWindow.isVisible) { self.updatePanelHiddenByQueue = YES; [self.updatePanelWindow orderOut:nil]; }
@@ -20494,31 +20500,119 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   [self updateGroupBadges];
 }
 
+- (NSString *)diskVersionForItem:(DLUpdateItem *)it {
+  if (!it.path.length) return nil;
+  NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[it.path stringByAppendingPathComponent:@"Contents/Info.plist"]];
+  return info[@"CFBundleShortVersionString"];
+}
+
+- (void)terminateItemIfRunning:(DLUpdateItem *)it {
+  if (!it.bundleID.length) return;
+  for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:it.bundleID]) {
+    if (!it.path.length || [a.bundleURL.path isEqualToString:it.path]) [a terminate];
+  }
+}
+
+- (BOOL)pressUpdateMenuItemIn:(AXUIElementRef)el depth:(NSInteger)depth {
+  if (depth > 4) return NO;
+  CFTypeRef childrenRef = NULL;
+  if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) return NO;
+  NSArray *children = (__bridge_transfer NSArray *)childrenRef;
+  for (id child in children) {
+    AXUIElementRef c = (__bridge AXUIElementRef)child;
+    CFTypeRef roleRef = NULL;
+    AXUIElementCopyAttributeValue(c, kAXRoleAttribute, &roleRef);
+    BOOL isItem = roleRef && CFGetTypeID(roleRef) == CFStringGetTypeID() && CFEqual((CFStringRef)roleRef, kAXMenuItemRole);
+    if (roleRef) CFRelease(roleRef);
+    if (isItem) {
+      CFTypeRef titleRef = NULL;
+      AXUIElementCopyAttributeValue(c, kAXTitleAttribute, &titleRef);
+      if (titleRef) {
+        NSString *t = (__bridge_transfer NSString *)titleRef;
+        if ([t containsString:@"检查更新"] || [t containsString:@"软件更新"] || [t localizedCaseInsensitiveContainsString:@"check for updates"] || [t localizedCaseInsensitiveContainsString:@"software update"]) {
+          AXUIElementPerformAction(c, kAXPressAction);
+          return YES;
+        }
+      }
+    }
+    if ([self pressUpdateMenuItemIn:c depth:depth + 1]) return YES;
+  }
+  return NO;
+}
+
+- (void)triggerInAppUpdateCheck:(DLUpdateItem *)it {
+  if (!AXIsProcessTrusted()) {
+    [[DLUpdateEngine sharedEngine] logLine:[NSString stringWithFormat:@"%@：未授予辅助功能权限，跳过菜单触发，依赖应用启动自检", it.name]];
+    return;
+  }
+  pid_t pid = 0;
+  for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:it.bundleID ?: @""]) {
+    if (!it.path.length || [a.bundleURL.path isEqualToString:it.path]) { pid = a.processIdentifier; break; }
+  }
+  if (!pid) return;
+  AXUIElementRef app = AXUIElementCreateApplication(pid);
+  if (!app) return;
+  AXUIElementSetMessagingTimeout(app, 1.5);
+  CFTypeRef barRef = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &barRef) == kAXErrorSuccess && barRef) {
+    BOOL ok = [self pressUpdateMenuItemIn:(AXUIElementRef)barRef depth:0];
+    [[DLUpdateEngine sharedEngine] logLine:[NSString stringWithFormat:@"%@：%@", it.name, ok ? @"已触发应用内检查更新" : @"未找到检查更新菜单"]];
+    CFRelease(barRef);
+  }
+  CFRelease(app);
+}
+
 - (void)updateQueueTick:(NSTimer *)timer {
   if (self.updateQueueIndex >= (NSInteger)self.updateQueueItems.count) { [self finishInAppUpdateQueue]; return; }
   DLUpdateItem *it = self.updateQueueItems[self.updateQueueIndex];
   BOOL running = [self appUpdateItemIsRunning:it];
+  NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
   if (!self.updateQueueItemLaunched) {
     if (running) {
       self.updateQueueItemLaunched = YES;
-      it.detail = @"已打开，关闭该应用后自动继续";
+      self.updateQueueBaselineVersion = [self diskVersionForItem:it];
+      self.updateQueueSawVersionChange = NO;
+      self.updateQueueItemQuitAt = 0;
+      it.detail = @"已打开，正在检查更新…";
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self triggerInAppUpdateCheck:it];
+      });
       [self refreshAppUpdateUI];
       [self refreshAppUpdatePanel];
-    } else if ([[NSDate date] timeIntervalSince1970] - self.updateQueueItemOpenedAt > 15) {
+    } else if (now - self.updateQueueItemOpenedAt > 20) {
       it.detail = @"未能启动，已跳过";
       self.updateQueueIndex++;
       [self openCurrentUpdateQueueItem];
     }
     return;
   }
-  if (!running) {
-    it.detail = @"已关闭，已进入下一个";
-    self.updateQueueIndex++;
-    [self refreshAppUpdateUI];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      [self openCurrentUpdateQueueItem];
-    });
+  if (running) {
+    self.updateQueueItemQuitAt = 0;
+    NSString *v = [self diskVersionForItem:it];
+    if (!self.updateQueueSawVersionChange && self.updateQueueBaselineVersion.length && v.length && ![v isEqualToString:self.updateQueueBaselineVersion]) {
+      self.updateQueueSawVersionChange = YES;
+      it.detail = [NSString stringWithFormat:@"已更新到 %@，等待重启完成…", v];
+      __weak typeof(self) weakSelf = self;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if ([weakSelf appUpdateItemIsRunning:it]) {
+          it.detail = @"已更新，正在关闭应用…";
+          [weakSelf terminateItemIfRunning:it];
+        }
+      });
+      [self refreshAppUpdateUI];
+      [self refreshAppUpdatePanel];
+    }
+    return;
   }
+  if (self.updateQueueItemQuitAt <= 0) { self.updateQueueItemQuitAt = now; return; }
+  if (now - self.updateQueueItemQuitAt < 15.0) return;
+  it.detail = self.updateQueueSawVersionChange ? @"已更新并关闭" : @"已关闭";
+  self.updateQueueIndex++;
+  [self refreshAppUpdateUI];
+  [self refreshAppUpdatePanel];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [self openCurrentUpdateQueueItem];
+  });
 }
 
 - (NSImage *)statusIconWithBadgeText:(NSString *)text {
@@ -20581,7 +20675,12 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
 - (void)appUpdateInstallAll:(id)sender {
   DLUpdateEngine *engine = [DLUpdateEngine sharedEngine];
   if (engine.busy) return;
-  if (self.updateQueueTimer) { [self cancelInAppUpdateQueue]; [self showToast:@"已停止逐个更新"]; return; }
+  if (self.updateQueueTimer) {
+    if (!sender) return;
+    [self cancelInAppUpdateQueue];
+    [self showToast:@"已停止逐个更新"];
+    return;
+  }
   NSMutableArray *autos = [NSMutableArray array];
   NSMutableArray *opens = [NSMutableArray array];
   for (DLUpdateItem *it in [engine snapshotItems]) {
