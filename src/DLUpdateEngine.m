@@ -17,6 +17,11 @@ static NSString *DLSupportDir(void) {
     return dir;
 }
 
+static NSString *DLBrewCatalogPath(void) {
+    return [DLSupportDir() stringByAppendingPathComponent:@"brew_catalog.json"];
+}
+
+
 static NSString *DLGroupListsDir(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *cands = @[
@@ -391,6 +396,10 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
 @property (nonatomic, assign) BOOL installingAllFlag;
 @property (nonatomic, assign) BOOL notifyScheduled;
 @property (nonatomic, strong) NSMutableSet<NSString *> *scannedPaths;
+@property (nonatomic, strong) NSDictionary *brewCatalogByApp;
+@property (nonatomic, strong) NSDictionary *brewCatalogByBundle;
+@property (nonatomic, assign) NSTimeInterval brewCatalogStamp;
+@property (nonatomic, assign) BOOL catalogFetching;
 @end
 
 @implementation DLUpdateEngine
@@ -584,7 +593,8 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
             else if ([src isEqualToString:@"Homebrew"]) it.source = DLUpdateSourceHomebrew;
             else if ([src isEqualToString:@"App Store"]) it.source = DLUpdateSourceAppStore;
             it.detail = src.length ? src : @"有可用更新";
-            it.autoInstallable = (it.source != DLUpdateSourceUnknown);
+            if (u[@"auto"] != nil) it.autoInstallable = [u[@"auto"] boolValue];
+            else it.autoInstallable = (it.source == DLUpdateSourceSparkle || it.source == DLUpdateSourceAppStore);
             break;
         }
     }
@@ -613,6 +623,10 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
         }
         item.progress = 0;
     }
+    NSDictionary *catApp = nil, *catBundle = nil;
+    [self loadBrewCatalogCacheIntoAppMap:&catApp bundleMap:&catBundle];
+    [self applyBrewCatalogAppMap:catApp bundleMap:catBundle];
+    [self refreshBrewCatalogIfNeeded];
     [self notify];
     __weak typeof(self) weakSelf = self;
     dispatch_group_t group = dispatch_group_create();
@@ -779,7 +793,8 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
                              @"path": item.path ?: @"",
                              @"name": item.name ?: @"",
                              @"version": item.availableVersion ?: @"",
-                             @"source": item.sourceText ?: @""}];
+                             @"source": item.sourceText ?: @"",
+                             @"auto": @(item.autoInstallable)}];
     }
     NSDictionary *root = @{@"generatedAt": @([[NSDate date] timeIntervalSince1970]),
                            @"updates": updates};
@@ -789,6 +804,153 @@ static BOOL DLReplaceApp(NSString *src, NSString *dest, DLUpdateItem *item, NSSt
                                                                    object:nil
                                                                  userInfo:nil
                                                        deliverImmediately:YES];
+}
+
+- (BOOL)appHasSelfUpdater:(NSString *)path {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *probes = @[
+        @"Contents/Frameworks/Sparkle.framework",
+        @"Contents/Frameworks/Squirrel.framework",
+        @"Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt",
+        @"Contents/Resources/app-update.yml"
+    ];
+    for (NSString *rel in probes) {
+        if ([fm fileExistsAtPath:[path stringByAppendingPathComponent:rel]]) return YES;
+    }
+    return NO;
+}
+
+- (NSString *)bestCatalogVersion:(NSString *)raw installed:(NSString *)installed {
+    if (!raw.length || !installed.length) return nil;
+    NSString *v = [[raw componentsSeparatedByString:@","] firstObject];
+    v = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!v.length) return nil;
+    unichar c = [v characterAtIndex:0];
+    if (c < '0' || c > '9') return nil;
+    NSInteger dotsV = [[v componentsSeparatedByString:@"."] count];
+    NSInteger dotsI = [[installed componentsSeparatedByString:@"."] count];
+    if (dotsV != dotsI) return nil;
+    return DLCompareVersions(v, installed) == NSOrderedDescending ? v : nil;
+}
+
+static NSString *DLFirstCatalogVersion(NSString *raw) {
+    NSString *v = [[raw componentsSeparatedByString:@","] firstObject] ?: @"";
+    return [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+- (void)parseBrewCatalogData:(NSData *)data {
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![obj isKindOfClass:[NSArray class]]) return;
+    NSMutableDictionary *byApp = [NSMutableDictionary dictionary];
+    NSMutableDictionary *byBundle = [NSMutableDictionary dictionary];
+    for (NSDictionary *cask in (NSArray *)obj) {
+        if (![cask isKindOfClass:[NSDictionary class]]) continue;
+        NSString *token = cask[@"token"];
+        NSString *version = cask[@"version"];
+        if (![token isKindOfClass:[NSString class]] || !token.length) continue;
+        if (![version isKindOfClass:[NSString class]] || !version.length) continue;
+        if ([token rangeOfString:@"@"].location != NSNotFound) continue;
+        NSDictionary *entry = @{@"token": token, @"version": version};
+        id arts = cask[@"artifacts"];
+        if (![arts isKindOfClass:[NSArray class]]) continue;
+        for (NSDictionary *art in (NSArray *)arts) {
+            if (![art isKindOfClass:[NSDictionary class]]) continue;
+            id appNames = art[@"app"];
+            if ([appNames isKindOfClass:[NSArray class]]) {
+                for (id a in (NSArray *)appNames) {
+                    NSString *name = nil;
+                    if ([a isKindOfClass:[NSString class]]) name = a;
+                    else if ([a isKindOfClass:[NSDictionary class]]) name = a[@"target"] ?: a[@"source"];
+                    if (![name isKindOfClass:[NSString class]] || !name.length) continue;
+                    NSString *base = [[name lastPathComponent] lowercaseString];
+                    if (base.length) {
+                        NSDictionary *old = byApp[base];
+                        if (!old || DLCompareVersions(DLFirstCatalogVersion(entry[@"version"]), DLFirstCatalogVersion(old[@"version"])) == NSOrderedDescending) byApp[base] = entry;
+                    }
+                }
+            }
+            id un = art[@"uninstall"];
+            if ([un isKindOfClass:[NSArray class]]) {
+                for (NSDictionary *u in (NSArray *)un) {
+                    if (![u isKindOfClass:[NSDictionary class]]) continue;
+                    id q = u[@"quit"];
+                    NSArray *ids = [q isKindOfClass:[NSString class]] ? @[q] : ([q isKindOfClass:[NSArray class]] ? q : nil);
+                    for (NSString *bid in ids) {
+                        if (![bid isKindOfClass:[NSString class]] || !bid.length) continue;
+                        NSDictionary *old = byBundle[bid];
+                        if (!old || DLCompareVersions(DLFirstCatalogVersion(entry[@"version"]), DLFirstCatalogVersion(old[@"version"])) == NSOrderedDescending) byBundle[bid] = entry;
+                    }
+                }
+            }
+        }
+    }
+    self.brewCatalogByApp = byApp;
+    self.brewCatalogByBundle = byBundle;
+    self.brewCatalogStamp = [[NSDate date] timeIntervalSince1970];
+}
+
+- (void)loadBrewCatalogCacheIntoAppMap:(NSDictionary **)appMapOut bundleMap:(NSDictionary **)bundleMapOut {
+    if (!self.brewCatalogByApp) {
+        NSData *data = [NSData dataWithContentsOfFile:DLBrewCatalogPath()];
+        if (data.length) [self parseBrewCatalogData:data];
+    }
+    if (appMapOut) *appMapOut = self.brewCatalogByApp;
+    if (bundleMapOut) *bundleMapOut = self.brewCatalogByBundle;
+}
+
+- (void)refreshBrewCatalogIfNeeded {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (self.brewCatalogByApp && now - self.brewCatalogStamp < 86400) return;
+    if (self.catalogFetching) return;
+    self.catalogFetching = YES;
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 60;
+    cfg.timeoutIntervalForResource = 240;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://formulae.brew.sh/api/cask.json"]];
+    req.timeoutInterval = 240;
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (data.length > 1000000) {
+            [data writeToFile:DLBrewCatalogPath() atomically:YES];
+            [weakSelf parseBrewCatalogData:data];
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf notify]; });
+        }
+        weakSelf.catalogFetching = NO;
+        [session finishTasksAndInvalidate];
+    }];
+    [task resume];
+}
+
+- (void)applyBrewCatalogAppMap:(NSDictionary *)appMap bundleMap:(NSDictionary *)bundleMap {
+
+    if (!appMap.count) return;
+    for (DLUpdateItem *item in self.mutableItems) {
+        if (item.skipped) continue;
+        if (item.hasUpdate && item.autoInstallable) continue;
+        if (!item.installedVersion.length) continue;
+        NSString *base = [[item.path lastPathComponent] lowercaseString];
+        NSDictionary *entry = base.length ? appMap[base] : nil;
+        if (!entry && item.bundleID.length) entry = bundleMap[item.bundleID];
+        if (!entry) continue;
+        NSString *v = [self bestCatalogVersion:entry[@"version"] installed:item.installedVersion];
+        if (!v) {
+            if (item.source == DLUpdateSourceHomebrew && !item.autoInstallable) {
+                item.hasUpdate = NO;
+                item.availableVersion = @"";
+                item.detail = @"已是最新";
+            }
+            continue;
+        }
+        item.availableVersion = v;
+        item.availableBuild = @"";
+        item.source = DLUpdateSourceHomebrew;
+        item.caskName = entry[@"token"] ?: @"";
+        item.autoInstallable = NO;
+        item.hasUpdate = YES;
+        [self.scannedPaths addObject:item.path];
+        item.detail = [self appHasSelfUpdater:item.path] ? @"Homebrew 目录 · 在线更新" : @"Homebrew 目录";
+    }
 }
 
 - (void)finalizeCheck {
