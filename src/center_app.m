@@ -1579,6 +1579,7 @@ typedef NS_ENUM(NSInteger, DLRecordScene) { DLRecordSceneFull = 0, DLRecordScene
 @property NSTimeInterval updateQueueItemOpenedAt;
 @property (nonatomic, assign) BOOL updateQueueItemLaunched;
 @property (strong) ColorHoverButton *updatePanelAllButton;
+@property (nonatomic, assign) BOOL updatePanelHiddenByQueue;
 @property (strong) NSMutableSet *builtSections;
 @property (strong) QuickPanelController *quickPanel;
 @property NSInteger alertCPUCount, alertMemCount;
@@ -20472,8 +20473,10 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   self.updateQueueItems = sorted;
   self.updateQueueIndex = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"停止更新";
+  if (self.updatePanelWindow.isVisible) { self.updatePanelHiddenByQueue = YES; [self.updatePanelWindow orderOut:nil]; }
   self.updateQueueTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 target:self selector:@selector(updateQueueTick:) userInfo:nil repeats:YES];
   [self openCurrentUpdateQueueItem];
+  [self updateGroupBadges];
 }
 
 - (void)openCurrentUpdateQueueItem {
@@ -20485,6 +20488,7 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:it.path]];
   [self refreshAppUpdateUI];
   [self refreshAppUpdatePanel];
+  [self updateGroupBadges];
 }
 
 - (void)updateQueueTick:(NSTimer *)timer {
@@ -20518,6 +20522,8 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   if (self.updateQueueTimer) { [self.updateQueueTimer invalidate]; self.updateQueueTimer = nil; }
   self.updateQueueItems = nil; self.updateQueueIndex = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"全部更新";
+  if (self.updatePanelHiddenByQueue) { self.updatePanelHiddenByQueue = NO; [self.updatePanelWindow orderFrontRegardless]; }
+  [self updateGroupBadges];
   [self refreshAppUpdateUI];
   [self refreshAppUpdatePanel];
 }
@@ -20526,7 +20532,9 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   if (self.updateQueueTimer) { [self.updateQueueTimer invalidate]; self.updateQueueTimer = nil; }
   self.updateQueueItems = nil; self.updateQueueIndex = 0;
   if (self.updatePanelAllButton) self.updatePanelAllButton.title = @"全部更新";
+  if (self.updatePanelHiddenByQueue) { self.updatePanelHiddenByQueue = NO; [self.updatePanelWindow orderFrontRegardless]; }
   [self showToast:@"逐个更新完成"];
+  [self updateGroupBadges];
   [self refreshAppUpdateUI];
   [self refreshAppUpdatePanel];
 }
@@ -25610,7 +25618,13 @@ static NSArray<NSString *> *ParseCSVLine(NSString *line) {
   self.groupBadgeCounts = enabled ? [self computeGroupBadgeCounts] : @{};
   NSInteger totalRunning = 0;
   for (NSDictionary *d in self.groupBadgeCounts.allValues) totalRunning += [d[@"running"] integerValue];
-  if (totalRunning > 0 && enabled) {
+  if (self.updateQueueTimer) {
+    DLUpdateItem *cur = self.updateQueueIndex < (NSInteger)self.updateQueueItems.count ? self.updateQueueItems[self.updateQueueIndex] : nil;
+    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@" %ld/%lu", (long)self.updateQueueIndex + 1, (unsigned long)self.updateQueueItems.count] attributes:@{NSForegroundColorAttributeName: [NSColor systemBlueColor], NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightBold]}];
+    self.statusItem.button.attributedTitle = title;
+    self.statusItem.button.toolTip = [NSString stringWithFormat:@"逐个更新 %ld/%lu：%@（关闭该应用后自动继续）", (long)self.updateQueueIndex + 1, (unsigned long)self.updateQueueItems.count, cur.name ?: @""];
+    [NSApp dockTile].badgeLabel = [NSString stringWithFormat:@"%ld", (long)self.updateQueueIndex + 1];
+  } else if (totalRunning > 0 && enabled) {
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@" %ld", (long)totalRunning] attributes:@{NSForegroundColorAttributeName: [NSColor systemRedColor], NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightBold]}];
     self.statusItem.button.attributedTitle = title;
     self.statusItem.button.toolTip = [NSString stringWithFormat:@"分组内共有 %ld 个应用正在运行", (long)totalRunning];
